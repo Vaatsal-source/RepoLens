@@ -35,7 +35,7 @@ class RepoState(TypedDict):
 class CodeIntelAgenticPlatform:
     def __init__(self, model_name="gemini-2.5-flash"):
         self.model_name = model_name
-        self.fallback_model = "gemini-1.5-flash"
+        self.fallback_model = "gemini-2.5-flash-lite"
         self.context_engine = UnifiedContextEngine()
         
         api_key = os.getenv("GEMINI_API_KEY")
@@ -407,7 +407,7 @@ class CodeIntelAgenticPlatform:
         # 1. Phase 1: Classification
         yield "🔍 Classifying intent and structural routes...\n"
         try:
-            q_type_res = self.query_classifier(initial_state)
+            q_type_res = await asyncio.to_thread(self.query_classifier, initial_state)
             initial_state.update(q_type_res)
             yield f"↳ Route established: Layer '{initial_state['query_type'].upper()}' activated.\n\n"
         except Exception as e:
@@ -418,7 +418,7 @@ class CodeIntelAgenticPlatform:
         # 2. Phase 2: Retrieval
         yield "🗺️ Querying Vector & Graph databases for context...\n"
         try:
-            retrieval_res = self.retrieval_planner(initial_state)
+            retrieval_res = await asyncio.to_thread(self.retrieval_planner, initial_state)
             initial_state.update(retrieval_res)
         except Exception as e:
             yield f"❌ Backend Agent Engine Exception: {str(e)}\n"
@@ -431,13 +431,13 @@ class CodeIntelAgenticPlatform:
         
         try:
             if q_type == "code":
-                agent_res = self.code_agent(initial_state)
+                agent_res = await asyncio.to_thread(self.code_agent, initial_state)
             elif q_type == "architecture":
-                agent_res = self.graph_agent(initial_state)
+                agent_res = await asyncio.to_thread(self.graph_agent, initial_state)
             elif q_type == "documentation":
-                agent_res = self.documentation_agent(initial_state)
+                agent_res = await asyncio.to_thread(self.documentation_agent, initial_state)
             else:
-                agent_res = self.bug_hunter_agent(initial_state)
+                agent_res = await asyncio.to_thread(self.bug_hunter_agent, initial_state)
             
             initial_state.update(agent_res)
         except Exception as e:
@@ -477,14 +477,21 @@ class CodeIntelAgenticPlatform:
         """
         
         try:
-            response_stream = self._call_llm_with_retry(
+            response_stream = await asyncio.to_thread(
+                self._call_llm_with_retry,
                 contents=user_prompt,
                 system_instruction=system_instructions,
                 temperature=0.2,
-                is_stream=True
+                is_stream=True,
             )
-            
-            for chunk in response_stream:
+
+            # Pull each chunk in a worker thread so the event loop stays responsive.
+            stream_iter = iter(response_stream)
+            sentinel = object()
+            while True:
+                chunk = await asyncio.to_thread(next, stream_iter, sentinel)
+                if chunk is sentinel:
+                    break
                 if chunk.text:
                     yield chunk.text
                     

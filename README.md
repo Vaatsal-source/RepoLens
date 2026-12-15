@@ -1,140 +1,124 @@
-# 🧠 CodeIntel Core: Distributed Codebase Intelligence Platform
+# RepoLens
 
-CodeIntel Core is an enterprise-grade, multi-service monorepo application designed to ingest, clean, index, and query public software repositories. Utilizing a dual-engine architecture composed of a **Next.js 16 (Turbopack)** web client and a **FastAPI** AI streaming backend, the platform builds high-fidelity repository context networks by linking dense vector representations with structural Abstract Syntax Tree (AST) entity relationships across cloud databases.
+**Chat with any public GitHub repository.** Paste a repo URL, let RepoLens index it, then ask questions in plain English: what it does, how it is structured, where the bugs might be.
 
----
+![RepoLens UI](docs/screenshot.png)
 
-## 🗺️ System Architecture Overview
+## How it works
 
-The system abstracts repository analysis into decoupled pipelines, running asynchronously via an orchestrated monorepo topology:
+```
+                 ┌──────────────────────┐
+                 │  Next.js 16 frontend │   (Vercel)
+                 └──────────┬───────────┘
+                            │ REST + streamed text
+                 ┌──────────▼───────────┐
+                 │   FastAPI backend    │   (Render)
+                 └─┬──────┬──────┬────┬─┘
+        embeddings │      │      │    │ LLM calls
+          ┌────────▼┐ ┌───▼───┐ ┌▼────▼──┐ ┌───────────┐
+          │Pinecone │ │ Neon  │ │ Neo4j  │ │  Gemini   │
+          │ vectors │ │ Postg.│ │ graph  │ │ embed+LLM │
+          └─────────┘ └───────┘ └────────┘ └───────────┘
+```
 
+**Indexing** (`POST /api/ingest`): shallow-clone the repo, filter out binaries, lockfiles and build folders, embed each file with Gemini (768 dimensions), then store vectors in Pinecone (one namespace per workspace), file metadata in Neon Postgres, and a repository → file graph in Neo4j.
 
-              ┌────────────────────────────────────────┐
-              │          Next.js Web Client            │
-              │  (Workspace Ingestion / Chat Interface)│
-              └───────────────────┬────────────────────┘
-                                  │
-                     REST API     │  (CORS Allowed)
-                    (JSON/POST)   ▼
-              ┌────────────────────────────────────────┐
-              │       FastAPI Core AI Backend          │
-              │ (UnifiedContextEngine / warm state memory)
-              └──────┬────────────┬─────────────┬──────┘
-                     │            │             │
-    Vectors (768-dim)│            │Relational   │Graph Structural
-                     ▼            ▼             ▼
-             ┌──────────────┐┌──────────┐┌──────────────┐
-             │ Qdrant Cloud ││ Neon DB  ││  Neo4j Aura  │
-             │ (Similarity) ││(Postgres)││ (AST Graph)  │
-             └──────────────┘└──────────┘└──────────────┘
+**Asking** (`POST /api/search/stream`): a LangGraph workflow streams its progress back as it runs:
 
-### 🛰️ Core Infrastructure Layer
-1. **Frontend App (`/apps/web`):** Built on Next.js 16 with Tailwind CSS, utilizing a dark-cyberpunk, glassmorphic UI framework. Manages streaming server-side network requests and markdown compilation for complex code responses.
-2. **AI Backend Core (`/apps/ai-backend`):** Powered by FastAPI and Uvicorn. Keeps a warm memory instance of the `UnifiedContextEngine` to intercept pipeline requests instantly.
-3. **Multi-Model Cloud Storage Layer:**
-   * **Vector Search Engine:** Qdrant Cloud Cluster storing 768-dimensional dense code embeddings generated via the Gemini API.
-   * **Knowledge Graph Matrix:** Neo4j AuraDB handling directional property graphs mapping logical source file tracking and module connections.
-   * **Relational Storage:** Neon Postgres tracking workspace repository state history, metadata, and clean transactional file listings.
+1. **Classifier** decides whether the question is about code, architecture, documentation or bugs.
+2. **Retrieval** finds the most relevant files for the workspace in Pinecone and looks up their metadata in Postgres.
+3. **Specialist agent** does the analysis. The code, documentation and bug-hunter agents call Gemini. The graph agent pulls related files from Neo4j.
+4. **Synthesizer** streams the final answer.
 
----
+If Gemini's quota runs out, the agents fall back to a plain answer built from the retrieved context instead of failing.
 
-## 🛠️ Tech Stack & Dependencies
+## Tech stack
 
-### Frontend Framework
-* **Core:** Next.js 16.2.6 (Configured for Turbopack Engine Optimization)
-* **Styling:** Tailwind CSS (Custom Dark Cyberpunk Palette)
-* **Parsing:** ReactMarkdown (For rich code block and syntax formatting)
+| Layer | Tech |
+|---|---|
+| Frontend | Next.js 16 (Turbopack), React 19, Tailwind CSS 4, react-markdown |
+| Backend | Python 3.11, FastAPI, Uvicorn, LangGraph, SQLAlchemy, GitPython |
+| AI | Google Gemini (`gemini-2.5-flash` for chat, `gemini-embedding-2` for embeddings) |
+| Data | Pinecone (vectors), Neon Postgres (metadata), Neo4j Aura (graph) |
 
-### Backend Engine
-* **Core:** Python 3.11 / FastAPI (Asynchronous Worker Pool)
-* **Server Routing:** Uvicorn (Forced UTF-8 I/O Stream Mapping)
-* **AI Client:** Google GenAI SDK (`gemini-2.5-flash` for agent processing & Text Embeddings)
-* **Graph Database Driver:** `neo4j` (Bolt+s Secure Protocol Routing)
-* **ORM Engine:** SQLAlchemy (Relational mapping to Postgres client)
+## Project structure
 
----
+```
+codeintelligence/apps/
+  ai-backend/    FastAPI service
+    main.py           API routes, CORS, startup (creates DB tables)
+    agent_engine.py   LangGraph multi-agent workflow + streaming
+    context_engine.py cross-database retrieval helpers
+    search_engine.py  embeds a query and searches Pinecone
+    cloner.py         clones repos and filters indexable files
+    *_client.py       Gemini, Pinecone, Neo4j and Postgres clients
+    dns_fallback.py   retries failed DNS lookups via public DNS
+  web/           Next.js UI (app/page.js, src/services/codeIntelApi.js)
+scripts/         cross-platform dev and setup helpers
+render.yaml      Render blueprint for the backend
+```
 
-## 📁 Repository Directory Structure
+## Run locally
 
-```text
-CODEINTEL/                             # Root Workspace Directory
-├── .gitignore                         # Master disaster-prevention file exclude patterns
-├── package.json                       # Global Monorepo config & concurrent launch automation
-├── package-lock.json                  # Root tracking dependency lock state
-└── codeintelligence/
-    ├── apps/
-    │   ├── ai-backend/                # Python FastAPI Microservice Hub
-    │   │   ├── venv/                  # Localized Python execution binaries (Ignored)
-    │   │   ├── main.py                # Main backend routing & CORS middleware configuration
-    │   │   ├── context_engine.py      # Unified orchestration logic layer
-    │   │   ├── embedding_client.py    # Google GenAI semantic embedding client
-    │   │   └── requirements.txt       # Python operational package dependencies
-    │   └── web/                       # Next.js Web UI Core Workspace
-    │       ├── app/
-    │       │   ├── globals.css        # Background auroral mesh and dark layouts
-    │       │   ├── layout.js          # Root HTML frame wrapper
-    │       │   └── page.js            # Client-side form management & chat messaging UI
-    │       ├── src/services/
-    │       │   └── codeIntelApi.js    # Unified cross-origin Fetch client methods
-    │       └── next.config.mjs        # NextJS experimental compiler properties
-    └── node_modules/                  # Universal node package workspace pool
+**You need:** Node 20+, Python 3.11, git, and free accounts for [Gemini](https://aistudio.google.com/apikey), [Neon](https://neon.tech), [Pinecone](https://app.pinecone.io) and [Neo4j Aura](https://neo4j.com/cloud/aura-free/).
 
-🚀 Local Development Setup & Launch
-This platform uses workspace pooling, meaning all JavaScript packages are handled automatically by the master root node folder. Follow these steps to spin up the entire ecosystem on Windows machines:
+```bash
+npm install                 # frontend and root tooling
+npm run setup:backend       # creates the Python venv and installs requirements
+```
 
-1. Prerequisites & Environment Check
-Ensure your cloud environment credentials are populated within /apps/ai-backend/.env (masked from tracking):
+Copy `codeintelligence/apps/ai-backend/.env.example` to `.env` (or `.env.local`) in the same folder and fill it in:
 
-Plaintext
+| Variable | Where to get it |
+|---|---|
+| `GEMINI_API_KEY` | Google AI Studio |
+| `DATABASE_URL` | Neon → Connect (any `postgres://` or `postgresql://` string works) |
+| `PINECONE_API_KEY` | Pinecone → API Keys. The index is created automatically on first ingest |
+| `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | Neo4j Aura credentials file |
+| `PRODUCTION_FRONTEND_URL` | Only for deployment: your Vercel URL, comma-separated if several |
 
-# Qdrant Vector DB Configuration
-QDRANT_URL=""
-QDRANT_API_KEY=""
+Optional: `PINECONE_INDEX_NAME` (default `code-segments`), `PINECONE_CLOUD` (`aws`) and `PINECONE_REGION` (`us-east-1`).
 
-# Neo4j Graph DB Configuration
-NEO4J_URI=""
-NEO4J_USER=""
-NEO4J_PASSWORD=""
+Start everything:
 
-# Redis Queue Configuration
-REDIS_URL=""
-
-#Gemini API Key
-GEMINI_API_KEY=""
-
-NEXT_PUBLIC_API_BASE_URL="http://127.0.0.1:8000"
-
-
-2. Multi-Service Ingestion Installation
-From the absolute root directory (CODEINTEL), run the universal dependency collector:
-
-PowerShell
-npm install
-3. Running the Parallel Server Stack
-To initialize both servers concurrently with strict Windows command stream protection, execute:
-
-PowerShell
+```bash
 npm run dev
-The automation script will handle the following loops natively:
+```
 
-Backend: Spins up your Python environment with forced UTF-8 console output modes (-X utf8) on http://127.0.0.1:8000.
+- Frontend: http://localhost:3000
+- Backend: http://127.0.0.1:8001 (health check at `/api/health`, interactive docs at `/docs`)
 
-Frontend: Boots the Turbopack dev compiler on http://localhost:3000.
+Then enter a workspace ID and a public GitHub URL, click **Index Repository**, and ask away. A small repo such as `https://github.com/octocat/Spoon-Knife` is a good first test.
 
-🛡️ Production & Git Push Safety Controls
-To prevent leaking sensitive environment structures or massive dependency trees, verify the project's tracking indexes prior to staging operations:
+To point the frontend at a different backend, set `NEXT_PUBLIC_API_URL` in `codeintelligence/apps/web/.env.local`.
 
-PowerShell
-git status
-Disaster Prevention Layer: The absolute root .gitignore blocks .env, internal virtual environments (/venv/), file systems (__pycache__/), and build compilation directories (.next/) globally across all sub-folders.
+## API
 
-🛰️ Deployment Topology
-Frontend: Hosted via Vercel. Configure Root Directory to codeintelligence/apps/web.
+| Method | Path | Body | Purpose |
+|---|---|---|---|
+| GET | `/api/health` | | Liveness check |
+| POST | `/api/ingest` | `{repository_url, repository_id}` | Clone, embed and index a repo (re-indexing replaces the old data) |
+| POST | `/api/search/stream` | `{query, repository_id}` | Streamed multi-agent answer |
+| POST | `/api/search` | `{query, repository_id}` | Same, non-streaming: `{answer}` |
 
-Backend: Hosted via Render. Point to the root repository and isolate execution parameters via Root Directory: codeintelligence/apps/ai-backend.
+## Deploy
 
-<img width="1918" height="902" alt="image" src="https://github.com/user-attachments/assets/d71cde29-5acb-4c32-833d-2685caafd28d" />
+**Backend on Render:** create a Blueprint from this repo (it reads `render.yaml`), or a Web Service with root directory `codeintelligence/apps/ai-backend`, build `pip install -r requirements.txt`, start `uvicorn main:app --host 0.0.0.0 --port $PORT` and health check `/api/health`. Add the environment variables above.
 
+**Frontend on Vercel:** import the repo with root directory `codeintelligence/apps/web` and set `NEXT_PUBLIC_API_URL` to your Render URL. Redeploy after changing it, since the value is baked in at build time.
 
+Render's free tier sleeps when idle, so the first request can take 30-60 seconds.
 
+## Limits to know about
 
+- Only **public** repositories are supported.
+- Each file gets **one** embedding (its first 8,000 characters), and answers use the **top 2** matching files. Questions about a specific function inside a big file may miss detail.
+- Indexing waits about 5 seconds per file to respect Gemini's free-tier quota, so large repos take a while. It runs as a single long request.
+- The Neo4j graph currently holds repository and file nodes only (it does not parse imports or calls yet).
+
+## Troubleshooting
+
+- **Port 8000 is in use** (Docker Desktop uses it): that is why the backend runs on 8001.
+- **"Failed to fetch" in the browser:** the backend is down, or an old backend process still holds port 8001. Check `netstat -ano | findstr :8001` and end stale `python.exe` processes. When stopping `npm run dev`, press `Y` at "Terminate batch job".
+- **Database hostnames do not resolve** (some routers and ISPs refuse certain cloud hostnames): the backend retries through Google and Cloudflare DNS automatically (`dns_fallback.py`), with no system changes needed.
+- **Neo4j "Unable to retrieve routing information":** usually a missing certificate authority on Windows. The backend already uses the `certifi` bundle. Also check that your Aura instance is running, since free instances pause when idle.

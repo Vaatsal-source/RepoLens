@@ -1,5 +1,6 @@
 import os
 import shutil
+import tempfile
 from git import Repo
 from pathlib import Path
 
@@ -16,9 +17,10 @@ IGNORED_EXTENSIONS = {
 }
 
 class RepositoryManager:
-    def __init__(self, base_download_dir="tmp_repos"):
-        # Store temporary clones inside the workspace directory for easy relative tracking
-        self.base_dir = Path(__file__).parent / base_download_dir
+    def __init__(self, base_download_dir="repolens_repos"):
+        # Clone outside the project folder so the dev server's auto-reload does not restart
+        # (and drop the request) while files are being written.
+        self.base_dir = Path(tempfile.gettempdir()) / base_download_dir
         self.base_dir.mkdir(parents=True, exist_ok=True)
 
     def extract_source_files(self, repo_path):

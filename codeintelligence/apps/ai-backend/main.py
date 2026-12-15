@@ -1,6 +1,21 @@
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+# Load .env.local first (it wins), then .env, before any module reads its settings.
+_here = Path(__file__).parent
+load_dotenv(_here / ".env.local")
+load_dotenv(_here / ".env")
+
+import dns_fallback
+
+dns_fallback.install()
+
+import os
 import sys
 import time
 import traceback
+from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
@@ -14,18 +29,28 @@ from graph_client import GraphDBClient
 from models import FileMetadata, Repository
 from postgres_client import PostgresClient
 from vector_client import VectorDBClient
-import os
 
-app = FastAPI(title="CodeIntel Agentic Backend", version="2.0.0")
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    # Create the Postgres tables on first boot so a fresh database works out of the box.
+    PostgresClient().init_tables()
+    yield
+
+
+app = FastAPI(title="CodeIntel Agentic Backend", version="2.0.0", lifespan=lifespan)
 
 allowed_origins = [
     "http://localhost:3000",
     "http://127.0.0.1:3000",
 ]
 
-PRODUCTION_FRONTEND_URL = os.getenv("PRODUCTION_FRONTEND_URL")
-if PRODUCTION_FRONTEND_URL:
-    allowed_origins.append(PRODUCTION_FRONTEND_URL)
+# Comma-separated list of extra allowed origins (e.g. the Vercel URL). No trailing slash needed.
+for origin in os.getenv("PRODUCTION_FRONTEND_URL", "").split(","):
+    origin = origin.strip().rstrip("/")
+    if origin:
+        allowed_origins.append(origin)
 
 app.add_middleware(
     CORSMiddleware,
@@ -34,6 +59,9 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# Gemini embedding inputs are token-limited; very large files are truncated before embedding.
+MAX_EMBED_CHARS = 8000
 
 context_engine = UnifiedContextEngine()
 agentic_platform = CodeIntelAgenticPlatform()
@@ -46,7 +74,7 @@ class IngestRequest(BaseModel):
 
 class SearchRequest(BaseModel):
     query: str
-    repository_id: str = None
+    repository_id: str | None = None
 
 
 def clean_required_text(value: str, field_name: str) -> str:
@@ -90,7 +118,7 @@ async def semantic_code_stream(payload: SearchRequest):
 
 
 @app.post("/api/search")
-async def semantic_code_search(payload: SearchRequest):
+def semantic_code_search(payload: SearchRequest):
     """
     Backward compatible non-streaming search route with workspace isolation.
     """
@@ -110,7 +138,7 @@ async def semantic_code_search(payload: SearchRequest):
 
 
 @app.post("/api/ingest")
-async def ingest_repository(payload: IngestRequest):
+def ingest_repository(payload: IngestRequest):
     cloner = RepositoryManager()
     pg_client = PostgresClient()
     v_client = VectorDBClient()
@@ -160,7 +188,7 @@ async def ingest_repository(payload: IngestRequest):
 
             for attempt in range(max_retries):
                 try:
-                    ai_vector = context_engine.search_engine.embedder.get_embedding(file["content"])
+                    ai_vector = context_engine.search_engine.embedder.get_embedding(file["content"][:MAX_EMBED_CHARS])
                     break
                 except Exception as embed_err:
                     error_msg = str(embed_err)

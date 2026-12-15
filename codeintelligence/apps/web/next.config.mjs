@@ -1,10 +1,13 @@
+import { fileURLToPath } from "node:url";
+import { dirname, join } from "node:path";
+
+const here = dirname(fileURLToPath(import.meta.url));
+
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactCompiler: true,
-  // Move turbo to the root object layer out of experimental
-  turbo: {
-    root: '../../..' 
-  }
+  // Monorepo root, so Turbopack resolves hoisted workspace dependencies.
+  turbopack: { root: join(here, "../../..") },
 };
 
 export default nextConfig;
