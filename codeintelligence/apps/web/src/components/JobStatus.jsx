@@ -1,5 +1,7 @@
 "use client";
 
+const filesLabel = (n) => `${n} ${n === 1 ? "file" : "files"} indexed`;
+
 const STEPS = [
   { key: "queued", label: "Queued" },
   { key: "cloning", label: "Cloning" },
@@ -12,7 +14,7 @@ const STEPS = [
 export default function JobStatus({ repo }) {
   const job = repo.latest_job;
   if (!job) {
-    return repo.indexed_at ? <p className="mt-2 text-xs text-dim">{repo.file_count} files indexed</p> : null;
+    return repo.indexed_at ? <p className="mt-2 text-xs text-dim">{filesLabel(repo.file_count)}</p> : null;
   }
 
   if (job.status === "failed") {
@@ -27,7 +29,7 @@ export default function JobStatus({ repo }) {
   if (job.status === "done") {
     return (
       <p className="mt-2 text-xs text-ok">
-        {repo.file_count} files indexed
+        {filesLabel(repo.file_count)}
         {job.message && job.message.startsWith("The embedding quota") ? <span className="mt-1 block text-warn">{job.message}</span> : null}
       </p>
     );
