@@ -103,15 +103,15 @@ Render's free tier sleeps when idle, so the first request can take 30-60 seconds
 
 ```
 codeintelligence/apps/ai-backend/
-  main.py            routes, CORS, startup (tables + worker)
-  auth.py            bcrypt + signed tokens        validation.py   every user-facing input check
-  jobs.py            Postgres queue + worker       ingestion.py    clone -> chunk -> embed -> index
-  ratelimit.py       sliding window + advisory locks
-  agent_engine.py    LangGraph flow + streaming    llm.py          fallback ladder (budget, retries, model, extractive)
-  search_engine.py   hybrid retrieval              chunker.py / imports.py / overview.py
-  cloner.py          hardened clone + file filter  gemini_client.py / embedding_client.py
-  *_client.py        Postgres, Pinecone, Neo4j     dns_fallback.py  public-DNS retry for restrictive networks
-  devtools/ai_proxy.py   fake / metered Gemini     tests/           offline test suite
+  main.py              routes, CORS, startup (tables + worker); entry point `uvicorn main:app`
+  core/                config.py (env + limits), services.py (swappable singletons), dns_fallback.py
+  security/            auth.py (bcrypt + JWT), validation.py (input checks), ratelimit.py (advisory locks + windows)
+  pipeline/            jobs.py (queue + worker), ingestion.py (clone -> chunk -> embed -> index),
+                       cloner.py, chunker.py, imports.py, overview.py
+  storage/             models.py (tables), postgres_client.py, vector_client.py (Pinecone), graph_client.py (Neo4j)
+  ai/                  gemini_client.py, embedding_client.py, search_engine.py (hybrid retrieval),
+                       llm.py (fallback ladder), agent_engine.py (LangGraph flow)
+  devtools/ai_proxy.py fake / metered Gemini     tests/   offline test suite
 codeintelligence/apps/web/
   app/page.js        landing page    app/{login,signup}/   auth    app/app/page.js   workspace
   src/components/CodeConstellation.jsx   the Three.js scene

@@ -2,12 +2,12 @@ import os
 from contextlib import contextmanager
 from urllib.parse import urlparse
 
-import dns_fallback
+from core import dns_fallback
 from dotenv import load_dotenv
 from sqlalchemy import create_engine, text
 from sqlalchemy.orm import sessionmaker
 
-from models import Base
+from storage.models import Base
 
 load_dotenv()
 

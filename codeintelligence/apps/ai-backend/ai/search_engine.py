@@ -3,8 +3,8 @@ import math
 import re
 from collections import OrderedDict
 
-import config
-import services
+from core import config
+from core import services
 
 _STOPWORDS = set(
     "a an and are as at be by can do does for from how i in is it its of on or that the this to was what "

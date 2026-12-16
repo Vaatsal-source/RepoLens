@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from fastapi import HTTPException, Request
 from sqlalchemy import text
 
-from models import RateLimitBucket
-from postgres_client import SessionLocal, engine
+from storage.models import RateLimitBucket
+from storage.postgres_client import SessionLocal, engine
 
 _local_lock = threading.Lock()  # SQLite (tests/dev) has no advisory locks; serialise in-process instead
 

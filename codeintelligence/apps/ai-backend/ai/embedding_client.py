@@ -2,9 +2,9 @@ import time
 
 from google.genai import types
 
-import config
-import ratelimit
-from gemini_client import make_client, with_backoff
+from core import config
+from security import ratelimit
+from ai.gemini_client import make_client, with_backoff
 
 
 class GeminiEmbeddingClient:
@@ -30,7 +30,7 @@ class GeminiEmbeddingClient:
             )
 
         if not ratelimit.acquire_blocking("gemini-embed", config.GEMINI_EMBED_RPM, 60, config.EMBED_MAX_WAIT_S, sleep=self._sleep):
-            from gemini_client import QuotaExhausted
+            from ai.gemini_client import QuotaExhausted
 
             raise QuotaExhausted("Embedding rate budget is exhausted; try again shortly.")
         try:

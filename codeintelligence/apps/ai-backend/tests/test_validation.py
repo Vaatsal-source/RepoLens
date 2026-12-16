@@ -2,9 +2,9 @@ import os
 
 import pytest
 
-import config
-import validation as v
-from cloner import RepositoryManager, is_sensitive_name
+from core import config
+from security import validation as v
+from pipeline.cloner import RepositoryManager, is_sensitive_name
 
 
 @pytest.mark.parametrize("url", [
@@ -97,7 +97,7 @@ def test_clone_is_hardened_and_failures_are_user_safe(monkeypatch):
 
     import pytest as _pytest
 
-    from cloner import CloneError
+    from pipeline.cloner import CloneError
 
     seen = {}
 

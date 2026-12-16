@@ -3,9 +3,9 @@
 Each rung is cheaper than the last, and the user always gets a useful reply plus a plain-language notice."""
 import time
 
-import config
-import ratelimit
-from gemini_client import LLMUnavailable, QuotaExhausted, make_client, with_backoff
+from core import config
+from security import ratelimit
+from ai.gemini_client import LLMUnavailable, QuotaExhausted, make_client, with_backoff
 from google.genai import types
 
 SYSTEM_PROMPT = (

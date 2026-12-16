@@ -2,7 +2,7 @@
 import re
 from dataclasses import dataclass
 
-import config
+from core import config
 
 _SYMBOL_RE = re.compile(
     r"^\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?"

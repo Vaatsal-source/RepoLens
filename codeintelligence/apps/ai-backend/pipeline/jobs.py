@@ -10,9 +10,9 @@ from datetime import datetime, timedelta
 
 from sqlalchemy import select
 
-import config
-from models import IngestionJob, Repository
-from postgres_client import session_scope
+from core import config
+from storage.models import IngestionJob, Repository
+from storage.postgres_client import session_scope
 
 ACTIVE = ("queued", "running")
 

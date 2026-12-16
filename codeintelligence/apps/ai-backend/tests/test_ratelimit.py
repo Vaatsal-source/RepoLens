@@ -1,6 +1,6 @@
 import threading
 
-import ratelimit as rl
+from security import ratelimit as rl
 
 
 def test_allows_up_to_limit_then_blocks():

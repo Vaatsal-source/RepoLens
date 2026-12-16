@@ -5,9 +5,9 @@ import bcrypt
 import jwt
 from fastapi import Depends, Header, HTTPException
 
-import config
-from models import User
-from postgres_client import SessionLocal
+from core import config
+from storage.models import User
+from storage.postgres_client import SessionLocal
 
 _DUMMY_HASH = bcrypt.hashpw(b"timing-equalizer", bcrypt.gensalt(rounds=10))
 

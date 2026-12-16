@@ -7,7 +7,7 @@ _here = Path(__file__).parent
 load_dotenv(_here / ".env.local")
 load_dotenv(_here / ".env")
 
-import dns_fallback  # noqa: E402
+from core import dns_fallback  # noqa: E402
 
 dns_fallback.install()
 
@@ -22,16 +22,16 @@ from fastapi.responses import StreamingResponse  # noqa: E402
 from pydantic import BaseModel  # noqa: E402
 from sqlalchemy.exc import IntegrityError  # noqa: E402
 
-import auth  # noqa: E402
-import config  # noqa: E402
-import ingestion  # noqa: E402
-import jobs  # noqa: E402
-import ratelimit  # noqa: E402
-import services  # noqa: E402
-import validation  # noqa: E402
-from agent_engine import CodeIntelAgenticPlatform  # noqa: E402
-from models import IngestionJob, Repository, User  # noqa: E402
-from postgres_client import PostgresClient, session_scope  # noqa: E402
+from security import auth  # noqa: E402
+from core import config  # noqa: E402
+from pipeline import ingestion  # noqa: E402
+from pipeline import jobs  # noqa: E402
+from security import ratelimit  # noqa: E402
+from core import services  # noqa: E402
+from security import validation  # noqa: E402
+from ai.agent_engine import CodeIntelAgenticPlatform  # noqa: E402
+from storage.models import IngestionJob, Repository, User  # noqa: E402
+from storage.postgres_client import PostgresClient, session_scope  # noqa: E402
 
 _worker = None
 

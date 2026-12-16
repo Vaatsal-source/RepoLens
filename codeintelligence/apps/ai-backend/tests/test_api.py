@@ -1,9 +1,9 @@
 from fastapi.testclient import TestClient
 
-import config
-import jobs
+from core import config
+from pipeline import jobs
 import main
-from models import IngestionJob
+from storage.models import IngestionJob
 
 
 def client():

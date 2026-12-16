@@ -2,7 +2,7 @@
 import re
 from urllib.parse import urlparse
 
-import config
+from core import config
 
 
 class ValidationError(ValueError):

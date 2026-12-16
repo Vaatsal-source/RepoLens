@@ -4,17 +4,17 @@ from pathlib import Path
 
 import pytest
 
-import agent_engine
-import config
-import ingestion
-import jobs
-import services
-from cloner import ExtractResult
-from embedding_client import GeminiEmbeddingClient
-from gemini_client import QuotaExhausted
-from llm import LLM
-from models import IngestionJob, Repository, User
-from postgres_client import session_scope
+from ai import agent_engine
+from core import config
+from pipeline import ingestion
+from pipeline import jobs
+from core import services
+from pipeline.cloner import ExtractResult
+from ai.embedding_client import GeminiEmbeddingClient
+from ai.gemini_client import QuotaExhausted
+from ai.llm import LLM
+from storage.models import IngestionJob, Repository, User
+from storage.postgres_client import session_scope
 from tests.conftest import SAMPLE_REPO
 
 
@@ -199,7 +199,7 @@ def test_persistent_429_falls_back_to_extractive_answer_with_notice(indexed, pro
 
 
 def test_global_generation_budget_blocks_before_calling_the_api(indexed, proxy, no_sleep, monkeypatch):
-    import ratelimit
+    from security import ratelimit
 
     monkeypatch.setattr(config, "GEMINI_GENERATE_RPM", 1)
     monkeypatch.setattr(config, "GEN_MAX_WAIT_S", 0)

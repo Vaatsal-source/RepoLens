@@ -5,15 +5,15 @@ _factories = {}
 
 def _default_factories():
     def embedder():
-        from embedding_client import GeminiEmbeddingClient
+        from ai.embedding_client import GeminiEmbeddingClient
         return GeminiEmbeddingClient()
 
     def vector():
-        from vector_client import VectorDBClient
+        from storage.vector_client import VectorDBClient
         return VectorDBClient()
 
     def graph():
-        from graph_client import GraphDBClient
+        from storage.graph_client import GraphDBClient
         return GraphDBClient()
 
     return {"embedder": embedder, "vector": vector, "graph": graph}

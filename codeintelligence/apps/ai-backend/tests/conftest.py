@@ -36,9 +36,9 @@ from devtools import ai_proxy  # noqa: E402
 
 _server, _thread, _app = ai_proxy.run_in_thread(PROXY_PORT)
 
-import services  # noqa: E402
-from models import Base  # noqa: E402
-from postgres_client import engine  # noqa: E402
+from core import services  # noqa: E402
+from storage.models import Base  # noqa: E402
+from storage.postgres_client import engine  # noqa: E402
 
 
 class FakeVector:
@@ -93,8 +93,8 @@ def fresh_state():
     services.reset()
     services.override("vector", FakeVector())
     services.override("graph", FakeGraph())
-    import search_engine
-    import agent_engine
+    from ai import search_engine
+    from ai import agent_engine
     search_engine._QUERY_VECTOR_CACHE.clear()
     agent_engine._ANSWER_CACHE.clear()
     httpx.post(f"http://127.0.0.1:{PROXY_PORT}/__reset")

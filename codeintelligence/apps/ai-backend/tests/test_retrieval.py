@@ -1,8 +1,8 @@
-import config
-from chunker import build_chunks, chunk_file
-from imports import extract_edges
-from overview import build_overview
-from search_engine import rerank, select_context, tokenize
+from core import config
+from pipeline.chunker import build_chunks, chunk_file
+from pipeline.imports import extract_edges
+from pipeline.overview import build_overview
+from ai.search_engine import rerank, select_context, tokenize
 from tests.conftest import SAMPLE_REPO
 
 

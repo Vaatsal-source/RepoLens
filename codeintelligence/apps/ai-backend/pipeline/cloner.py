@@ -8,7 +8,7 @@ import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
 
-import config
+from core import config
 
 IGNORED_FOLDERS = {
     "node_modules", ".git", "build", "dist", "bin", "obj", "venv", ".venv", "env", "__pycache__",

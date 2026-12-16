@@ -2,17 +2,17 @@
 import traceback
 from datetime import datetime
 
-import config
-import services
-import validation
-from chunker import build_chunks
-from cloner import CloneError, RepositoryManager
-from gemini_client import LLMUnavailable, QuotaExhausted
-from imports import extract_edges
-from jobs import update_job
-from models import FileMetadata, IngestionJob, Repository
-from overview import build_overview
-from postgres_client import session_scope
+from core import config
+from core import services
+from security import validation
+from pipeline.chunker import build_chunks
+from pipeline.cloner import CloneError, RepositoryManager
+from ai.gemini_client import LLMUnavailable, QuotaExhausted
+from pipeline.imports import extract_edges
+from pipeline.jobs import update_job
+from storage.models import FileMetadata, IngestionJob, Repository
+from pipeline.overview import build_overview
+from storage.postgres_client import session_scope
 
 QUOTA_MESSAGE = "The embedding quota was reached"
 
