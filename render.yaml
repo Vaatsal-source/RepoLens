@@ -25,3 +25,5 @@ services:
         sync: false
       - key: PRODUCTION_FRONTEND_URL
         sync: false
+      - key: JWT_SECRET
+        generateValue: true

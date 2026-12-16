@@ -1,51 +1,66 @@
 import os
-from neo4j import GraphDatabase
+
 from dotenv import load_dotenv
+from neo4j import GraphDatabase
 
 load_dotenv()
 
-NEO4J_URI = os.getenv("NEO4J_URI")
-NEO4J_USER = os.getenv("NEO4J_USER")
-NEO4J_PASSWORD = os.getenv("NEO4J_PASSWORD")
 
 class GraphDBClient:
-    def __init__(self):
-        self.uri = NEO4J_URI
-        self.auth = (NEO4J_USER, NEO4J_PASSWORD)
-        # We don't verify connectivity on init to avoid holding long-lived idle connections
+    """Neo4j wrapper with one shared driver. Stores Repository -> File nodes and File -[:IMPORTS]-> File edges."""
 
-    def create_file_node(self, repo_id, file_path):
-        """Creates a codebase file node and links it directly to its parent Repository."""
-        query = """
-        MERGE (r:Repository {id: $repo_id})
-        MERGE (f:File {path: $file_path, repo_id: $repo_id})
-        MERGE (r)-[:CONTAINS_FILE]->(f)
-        RETURN f
-        """
-        # Using a direct context block guarantees the session is safely disposed of immediately
-        with GraphDatabase.driver(self.uri, auth=self.auth) as driver:
-            with driver.session() as session:
-                session.run(query, repo_id=repo_id, file_path=file_path)
+    def __init__(self):
+        self.uri = os.getenv("NEO4J_URI")
+        self.auth = (os.getenv("NEO4J_USER"), os.getenv("NEO4J_PASSWORD"))
+        self._driver = None
+
+    @property
+    def driver(self):
+        if self._driver is None:
+            self._driver = GraphDatabase.driver(
+                self.uri, auth=self.auth, max_connection_lifetime=240, liveness_check_timeout=30
+            )
+        return self._driver
+
+    def close(self):
+        if self._driver is not None:
+            self._driver.close()
+            self._driver = None
 
     def delete_repository(self, repo_id):
-        """Deletes graph nodes for a workspace before re-indexing it."""
-        query = """
-        MATCH (r:Repository {id: $repo_id})
-        OPTIONAL MATCH (r)-[:CONTAINS_FILE]->(f:File {repo_id: $repo_id})
-        DETACH DELETE f, r
-        """
-        with GraphDatabase.driver(self.uri, auth=self.auth) as driver:
-            with driver.session() as session:
-                session.run(query, repo_id=repo_id)
+        with self.driver.session() as session:
+            session.run("MATCH (f:File {repo_id: $id}) DETACH DELETE f", id=repo_id)
+            session.run("MATCH (r:Repository {id: $id}) DETACH DELETE r", id=repo_id)
 
-    def get_file_siblings(self, repo_id, current_file):
-        """Fetches related repository assets sharing the same root structure."""
-        query = """
-        MATCH (r:Repository {id: $repo_id})-[:CONTAINS_FILE]->(sibling:File)
-        WHERE sibling.path <> $current_file
-        RETURN sibling.path AS sibling_path LIMIT 5
-        """
-        with GraphDatabase.driver(self.uri, auth=self.auth) as driver:
-            with driver.session() as session:
-                result = session.run(query, repo_id=repo_id, current_file=current_file)
-                return [record["sibling_path"] for record in result]
+    def replace_repository(self, repo_id, paths: list, edges: list):
+        """Atomically-ish rebuild a repository's graph: files, containment, and import edges."""
+        self.delete_repository(repo_id)
+        with self.driver.session() as session:
+            session.run("MERGE (r:Repository {id: $id})", id=repo_id)
+            for start in range(0, len(paths), 500):
+                session.run(
+                    "UNWIND $paths AS p MATCH (r:Repository {id: $id}) "
+                    "CREATE (f:File {path: p, repo_id: $id}) CREATE (r)-[:CONTAINS_FILE]->(f)",
+                    id=repo_id, paths=paths[start : start + 500],
+                )
+            for start in range(0, len(edges), 500):
+                session.run(
+                    "UNWIND $edges AS e MATCH (a:File {path: e.src, repo_id: $id}), (b:File {path: e.dst, repo_id: $id}) "
+                    "MERGE (a)-[:IMPORTS]->(b)",
+                    id=repo_id, edges=edges[start : start + 500],
+                )
+
+    def neighbors(self, repo_id, paths: list, limit=8) -> dict:
+        """For each path: the files it imports and the files that import it (one hop)."""
+        if not paths:
+            return {}
+        query = (
+            "MATCH (f:File {repo_id: $id}) WHERE f.path IN $paths "
+            "OPTIONAL MATCH (f)-[:IMPORTS]->(out:File) "
+            "OPTIONAL MATCH (inn:File)-[:IMPORTS]->(f) "
+            "RETURN f.path AS path, collect(DISTINCT out.path)[..$limit] AS imports, "
+            "collect(DISTINCT inn.path)[..$limit] AS imported_by"
+        )
+        with self.driver.session() as session:
+            rows = session.run(query, id=repo_id, paths=paths, limit=limit)
+            return {r["path"]: {"imports": r["imports"], "imported_by": r["imported_by"]} for r in rows}

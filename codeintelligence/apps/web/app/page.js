@@ -1,255 +1,140 @@
 "use client";
 
-import { useState } from "react";
-import { ingestRepository, searchCodebaseStream } from "../src/services/codeIntelApi";
-import ReactMarkdown from "react-markdown";
+import Link from "next/link";
+import CodeConstellation from "../src/components/CodeConstellation";
+import Logo from "../src/components/Logo";
+import { useSignedIn } from "../src/lib/session";
 
-export default function Home() {
-  // Ingestion State
-  const [repoUrl, setRepoUrl] = useState("");
-  const [repoId, setRepoId] = useState("");
-  const [indexedRepoId, setIndexedRepoId] = useState("");
-  const [isIngesting, setIsIngesting] = useState(false);
-  const [ingestStatus, setIngestStatus] = useState("");
+const STEPS = [
+  {
+    n: "01",
+    title: "Read",
+    body: "RepoLens clones the repository over HTTPS and drops what should never be searched: binaries, lockfiles, vendored code and anything that looks like a secret.",
+  },
+  {
+    n: "02",
+    title: "Map",
+    body: "Files are split into sections, embedded in batches and linked by their imports, so a question can follow a function into the files that call it.",
+  },
+  {
+    n: "03",
+    title: "Answer",
+    body: "Your question finds the best sections, pulls in their neighbours, and the model answers from that code, citing the path and line range.",
+  },
+];
 
-  // Chat State
-  const [messages, setMessages] = useState([
-    {
-      role: "assistant",
-      content:
-        "Hello! Codebase synced successfully. Ask me anything about your files, architecture, or variable layouts.",
-    },
-  ]);
-  const [userQuery, setUserQuery] = useState("");
-  const [isSearching, setIsSearching] = useState(false);
+const FEATURES = [
+  ["Answers you can check", "Every answer names the files and line ranges it drew from, so verifying a claim takes seconds."],
+  ["Follows the imports", "A graph of which file uses which lets architecture and impact questions reach past the top search hits."],
+  ["Stays useful under quota", "Indexing runs in a queue with live progress. If the model is rate-limited you still get the retrieved code, not an error."],
+  ["Private to your account", "Each account has its own library. Secret files are never read, and text inside a repo is treated as data, never as instructions."],
+];
 
-  // Trigger Backend Parsing and Multi-Cloud Storage Sync
-  const handleIngest = async (e) => {
-    e.preventDefault();
-    const cleanRepoUrl = repoUrl.trim();
-    const cleanRepoId = repoId.trim();
+const STACK = [
+  ["Retrieval", "Gemini embeddings, Pinecone, a lexical rerank that costs nothing"],
+  ["Reasoning", "A LangGraph flow that spends one model call per question"],
+  ["Platform", "FastAPI, a Postgres job queue, Neo4j, Next.js, Three.js"],
+];
 
-    if (!cleanRepoUrl || !cleanRepoId) {
-      alert("Please fill out both the Repository ID and Git URL targets.");
-      return;
-    }
-
-    setIsIngesting(true);
-    setIngestStatus(
-      "🔄 Cloning repository, parsing AST, and distributing cloud contexts...",
-    );
-
-    try {
-      const data = await ingestRepository(cleanRepoUrl, cleanRepoId);
-      setIndexedRepoId(data.repository_id);
-      setIngestStatus(
-        `Successfully indexed workspace "${data.repository_id}"! Managed ${data.files_indexed} of ${data.files_discovered ?? data.files_indexed} source files.`,
-      );
-      setMessages([
-        {
-          role: "assistant",
-          content: `Workspace "${data.repository_id}" is active. Ask me anything about this repo.`,
-        },
-      ]);
-    } catch (err) {
-      setIngestStatus(`❌ Ingestion broken: ${err.message}`);
-    } finally {
-      setIsIngesting(false);
-    }
-  };
-
-  // Trigger Live Multi-Agent Token Stream via Central API Service
-  const handleSendMessage = async (e) => {
-    e.preventDefault();
-    if (!userQuery.trim()) return;
-    if (!indexedRepoId) {
-      alert("Please index a workspace before asking the agent.");
-      return;
-    }
-
-    const currentQuery = userQuery;
-    const currentRepoId = indexedRepoId;
-    setUserQuery(""); // Clear input bar immediately
-
-    // 1. Append user prompt instantly to chat log
-    setMessages((prev) => [...prev, { role: "user", content: currentQuery }]);
-    setIsSearching(true);
-
-    // 2. Insert an empty placeholder message shell for the assistant to fill live
-    setMessages((prev) => [...prev, { role: "assistant", content: "" }]);
-
-    try {
-      // FIXED: Passed repoId as the second parameter to constrain searches to the target workspace
-      const response = await searchCodebaseStream(currentQuery, currentRepoId);
-
-      if (!response.body) {
-        throw new Error("No readable network stream returned from backend.");
-      }
-
-      const reader = response.body.getReader();
-      const decoder = new TextDecoder();
-      let done = false;
-
-      // 3. Process incoming text data chunks asynchronously
-      while (!done) {
-        const { value, done: doneReading } = await reader.read();
-        done = doneReading;
-        
-        const chunkValue = decoder.decode(value, { stream: !done });
-
-        // Target and update only the placeholder entry at the end of the history array
-        setMessages((prev) => {
-          const updated = [...prev];
-          const lastMessageIndex = updated.length - 1;
-          updated[lastMessageIndex] = {
-            ...updated[lastMessageIndex],
-            content: updated[lastMessageIndex].content + chunkValue,
-          };
-          return updated;
-        });
-      }
-    } catch (err) {
-      // Capture stream disruptions cleanly without crashing the visual dashboard
-      setMessages((prev) => {
-        const updated = [...prev];
-        const lastMessageIndex = updated.length - 1;
-        updated[lastMessageIndex] = {
-          role: "assistant",
-          content: `❌ Network request layer failed to pull context: ${err.message}`,
-        };
-        return updated;
-      });
-    } finally {
-      setIsSearching(false);
-    }
-  };
+export default function Landing() {
+  const signedIn = useSignedIn();
+  const primaryHref = signedIn ? "/app" : "/signup";
+  const primaryLabel = signedIn ? "Open your library" : "Create free account";
 
   return (
-    <main className="min-h-screen bg-neutral-950 text-neutral-100 flex flex-col font-sans">
-      {/* HEADER BAR */}
-      <header className="border-b border-neutral-800 bg-neutral-900/50 p-4 backdrop-blur">
-        <div className="max-w-6xl mx-auto flex justify-between items-center">
-          <h1 className="text-xl font-bold tracking-tight text-emerald-400 font-mono">
-            🧠 CodeIntel . Core
-          </h1>
-          <div className="text-xs text-neutral-400 font-mono">
-            System Engine Matrix: Gemini Cloud 2.5
-          </div>
+    <div className="relative">
+      <CodeConstellation />
+
+      <header className="fixed inset-x-0 top-0 z-20 border-b border-line/60 bg-bg/55 backdrop-blur-md">
+        <div className="mx-auto flex h-16 max-w-6xl items-center justify-between px-6">
+          <Logo />
+          <nav className="flex items-center gap-2 text-sm">
+            {signedIn ? (
+              <Link href="/app" className="btn btn-primary !py-2">Open app</Link>
+            ) : (
+              <>
+                <Link href="/login" className="rounded-full px-4 py-2 text-soft transition hover:text-ink">Sign in</Link>
+                <Link href="/signup" className="btn btn-primary !py-2">Get started</Link>
+              </>
+            )}
+          </nav>
         </div>
       </header>
 
-      <div className="max-w-6xl w-full mx-auto p-4 grid grid-cols-1 md:grid-cols-3 gap-6 flex-1 items-stretch">
-        {/* LEFT COLUMN: CONTROL & INGESTION BLOCK */}
-        <div className="md:col-span-1 flex flex-col gap-4">
-          <div className="bg-neutral-900 border border-neutral-800 rounded-xl p-5 shadow-lg">
-            <h2 className="text-sm font-semibold uppercase tracking-wider text-neutral-400 mb-4 font-mono">
-              📁 Pipeline Workspace Ingestion
-            </h2>
-            <form onSubmit={handleIngest} className="flex flex-col gap-3">
-              <div>
-                <label className="block text-xs text-neutral-500 font-mono mb-1">
-                  WORKSPACE REPO ID
-                </label>
-                <input
-                  type="text"
-                  value={repoId}
-                  onChange={(e) => setRepoId(e.target.value)}
-                  placeholder="e.g., custom-app-sync"
-                  className="w-full bg-neutral-950 border border-neutral-800 rounded-lg p-2 text-sm text-neutral-200 focus:outline-none focus:border-emerald-500 transition-colors font-mono"
-                />
-              </div>
-              <div>
-                <label className="block text-xs text-neutral-500 font-mono mb-1">
-                  GIT TARGET URL
-                </label>
-                <input
-                  type="url"
-                  value={repoUrl}
-                  onChange={(e) => setRepoUrl(e.target.value)}
-                  placeholder="https://github.com/..."
-                  className="w-full bg-neutral-950 border border-neutral-800 rounded-lg p-2 text-sm text-neutral-200 focus:outline-none focus:border-emerald-500 transition-colors font-mono"
-                />
-              </div>
-              <button
-                type="submit"
-                disabled={isIngesting}
-                className="w-full mt-2 bg-emerald-600 hover:bg-emerald-500 disabled:bg-neutral-800 disabled:text-neutral-500 text-neutral-950 text-sm p-2 rounded-lg transition-colors cursor-pointer font-semibold font-mono"
-              >
-                {isIngesting ? "Processing Matrix..." : "Index Repository"}
-              </button>
-            </form>
-
-            {ingestStatus && (
-              <div className="mt-4 p-3 rounded-lg bg-neutral-950 border border-neutral-800 text-xs font-mono whitespace-pre-wrap leading-relaxed text-neutral-300">
-                {ingestStatus}
-              </div>
-            )}
-            {indexedRepoId && (
-              <div className="mt-3 text-xs text-emerald-400 font-mono">
-                Active workspace: {indexedRepoId}
-              </div>
-            )}
+      <main className="relative z-10 mx-auto max-w-6xl px-6">
+        {/* Hero */}
+        <section data-stage="0" className="flex min-h-screen flex-col justify-center pb-16 pt-28">
+          <h1 className="display text-[clamp(3.4rem,10vw,8.5rem)] text-ink">
+            Ask your
+            <br />
+            codebase.
+          </h1>
+          <p className="mt-8 max-w-xl text-lg leading-relaxed text-soft">
+            Paste a GitHub link. RepoLens indexes the repository, maps how its files import each other, and answers questions with the exact lines it used.
+          </p>
+          <div className="mt-10 flex flex-wrap items-center gap-3">
+            <Link href={primaryHref} className="btn btn-primary">{primaryLabel}</Link>
+            {!signedIn && <Link href="/login" className="btn btn-ghost">Sign in</Link>}
           </div>
-        </div>
+          <p className="mt-6 max-w-md text-sm text-dim">Works with any public GitHub repository. Your library stays private to your account.</p>
+        </section>
 
-        {/* RIGHT COLUMN: INTERACTIVE AGENT CONTEXT CHAT FEED */}
-        <div className="md:col-span-2 flex flex-col bg-neutral-900 border border-neutral-800 rounded-xl shadow-lg overflow-hidden h-[75vh]">
-          {/* CHAT DISPLAY FEED */}
-          <div className="flex-1 overflow-y-auto p-5 flex flex-col gap-4">
-            {messages.map((msg, index) => {
-              // Avoid showing empty trailing bubble blocks until typing has officially commenced
-              if (msg.role === "assistant" && msg.content === "" && isSearching) return null;
-              
-              return (
-                <div
-                  key={index}
-                  className={`flex flex-col max-w-[85%] rounded-xl p-4 text-sm leading-relaxed ${
-                    msg.role === "user"
-                      ? "bg-emerald-950/40 border border-emerald-800/50 self-end text-neutral-100"
-                      : "bg-neutral-950 border border-neutral-800 self-start text-neutral-300"
-                  }`}
-                >
-                  <span className="text-[10px] font-mono tracking-widest uppercase mb-1 block text-neutral-500">
-                    {msg.role === "user" ? "👨‍💻 Developer" : "🤖 CodeIntel Agent"}
-                  </span>
-                  <div className="prose prose-invert text-sm max-w-none font-sans space-y-2">
-                    <ReactMarkdown>{msg.content}</ReactMarkdown>
-                  </div>
+        {/* Process: a real sequence, so numbering carries meaning here */}
+        <section data-stage="1" className="flex min-h-screen flex-col justify-center py-24">
+          <h2 className="display max-w-2xl text-[clamp(2.4rem,6vw,4.6rem)] text-ink">Three steps from link to answer.</h2>
+          <ol className="mt-14 grid max-w-2xl gap-10">
+            {STEPS.map((step) => (
+              <li key={step.n} className="grid grid-cols-[3.2rem_1fr] gap-4 border-t border-line pt-6">
+                <span className="font-mono text-sm text-accent">{step.n}</span>
+                <div>
+                  <h3 className="font-display text-2xl tracking-tight text-ink">{step.title}</h3>
+                  <p className="mt-2 leading-relaxed text-soft">{step.body}</p>
                 </div>
-              );
-            })}
+              </li>
+            ))}
+          </ol>
+        </section>
 
-            {isSearching && messages[messages.length - 1]?.content === "" && (
-              <div className="bg-neutral-950 border border-neutral-800 rounded-xl p-4 text-sm self-start text-neutral-500 animate-pulse font-mono max-w-[85%]">
-                🤖 Vector-space lookup complete. Synthesizing cross-cluster
-                engineering answer...
+        {/* Qualities */}
+        <section data-stage="2" className="flex min-h-screen flex-col justify-center py-24">
+          <h2 className="display max-w-2xl text-[clamp(2.4rem,6vw,4.6rem)] text-ink">Built for repos you actually have to understand.</h2>
+          <dl className="mt-14 max-w-2xl">
+            {FEATURES.map(([title, body]) => (
+              <div key={title} className="border-t border-line py-6 sm:grid sm:grid-cols-[13rem_1fr] sm:gap-8">
+                <dt className="font-display text-xl tracking-tight text-ink">{title}</dt>
+                <dd className="mt-2 leading-relaxed text-soft sm:mt-0">{body}</dd>
               </div>
-            )}
-          </div>
+            ))}
+          </dl>
+        </section>
 
-          {/* PROMPT ACTION FOOTER */}
-          <form
-            onSubmit={handleSendMessage}
-            className="p-4 border-t border-neutral-800 bg-neutral-950 flex gap-2"
-          >
-            <input
-              type="text"
-              value={userQuery}
-              onChange={(e) => setUserQuery(e.target.value)}
-              placeholder={indexedRepoId ? "Ask a question about the active workspace..." : "Index a repository before asking questions..."}
-              className="flex-1 bg-neutral-900 border border-neutral-800 rounded-lg px-4 py-2 text-sm text-neutral-200 focus:outline-none focus:border-emerald-500 transition-colors"
-              disabled={isSearching}
-            />
-            <button
-              type="submit"
-              disabled={isSearching || !userQuery.trim() || !indexedRepoId}
-              className="bg-emerald-600 hover:bg-emerald-500 disabled:bg-neutral-800 text-neutral-950 px-4 py-2 rounded-lg text-sm font-semibold transition-colors font-mono cursor-pointer"
-            >
-              Send
-            </button>
-          </form>
+        {/* Stack */}
+        <section data-stage="2.6" className="flex min-h-[70vh] flex-col justify-center py-24">
+          <h2 className="display max-w-2xl text-[clamp(2.4rem,6vw,4.6rem)] text-ink">Under the hood.</h2>
+          <div className="mt-12 grid max-w-3xl gap-8 sm:grid-cols-3">
+            {STACK.map(([title, body]) => (
+              <div key={title} className="border-t border-line pt-5">
+                <h3 className="font-display text-lg text-ink">{title}</h3>
+                <p className="mt-2 text-sm leading-relaxed text-soft">{body}</p>
+              </div>
+            ))}
+          </div>
+        </section>
+
+        {/* Close */}
+        <section data-stage="3" className="flex min-h-screen flex-col items-center justify-center py-24 text-center">
+          <h2 className="display text-[clamp(3rem,9vw,7.5rem)] text-ink">Point it at a repo.</h2>
+          <p className="mt-6 max-w-md text-lg text-soft">Index it once, then ask away.</p>
+          <Link href={primaryHref} className="btn btn-primary mt-10">{primaryLabel}</Link>
+        </section>
+      </main>
+
+      <footer className="relative z-10 border-t border-line/60 bg-bg/60 py-8 backdrop-blur-sm">
+        <div className="mx-auto flex max-w-6xl flex-wrap items-center justify-between gap-4 px-6 text-sm text-dim">
+          <Logo />
+          <p>Built with Next.js, FastAPI and Three.js.</p>
         </div>
-      </div>
-    </main>
+      </footer>
+    </div>
   );
 }

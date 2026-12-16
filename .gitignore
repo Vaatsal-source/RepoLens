@@ -1,6 +1,7 @@
 # Dependencies & build output
 node_modules/
 .next/
+.next-*/
 out/
 build/
 dist/
@@ -30,3 +31,6 @@ Thumbs.db
 .vscode/
 .idea/
 .vercel
+
+# Local agent tooling
+.claude/

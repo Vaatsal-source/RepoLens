@@ -11,4 +11,4 @@ const run = (cmd, args) => {
 };
 
 run(isWin ? "py" : "python3", isWin ? ["-3.11", "-m", "venv", "venv"] : ["-m", "venv", "venv"]);
-run(join(backendDir, "venv", isWin ? "Scripts/python.exe" : "bin/python"), ["-m", "pip", "install", "-r", "requirements.txt"]);
+run(join(backendDir, "venv", isWin ? "Scripts/python.exe" : "bin/python"), ["-m", "pip", "install", "-r", "requirements-dev.txt"]);

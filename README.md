@@ -1,124 +1,132 @@
 # RepoLens
 
-**Chat with any public GitHub repository.** Paste a repo URL, let RepoLens index it, then ask questions in plain English: what it does, how it is structured, where the bugs might be.
+**Chat with any public GitHub repository.** Create an account, add a repo URL, watch it index, then ask questions. Answers cite the exact files and line ranges they came from.
 
-![RepoLens UI](docs/screenshot.png)
+![RepoLens landing page](docs/landing.jpg)
 
-## How it works
+![RepoLens workspace answering a question with cited sources](docs/workspace.jpg)
 
-```
-                 ┌──────────────────────┐
-                 │  Next.js 16 frontend │   (Vercel)
-                 └──────────┬───────────┘
-                            │ REST + streamed text
-                 ┌──────────▼───────────┐
-                 │   FastAPI backend    │   (Render)
-                 └─┬──────┬──────┬────┬─┘
-        embeddings │      │      │    │ LLM calls
-          ┌────────▼┐ ┌───▼───┐ ┌▼────▼──┐ ┌───────────┐
-          │Pinecone │ │ Neon  │ │ Neo4j  │ │  Gemini   │
-          │ vectors │ │ Postg.│ │ graph  │ │ embed+LLM │
-          └─────────┘ └───────┘ └────────┘ └───────────┘
-```
+## What it does
 
-**Indexing** (`POST /api/ingest`): shallow-clone the repo, filter out binaries, lockfiles and build folders, embed each file with Gemini (768 dimensions), then store vectors in Pinecone (one namespace per workspace), file metadata in Neon Postgres, and a repository → file graph in Neo4j.
+- **Landing page and accounts.** A scroll-driven Three.js landing page leads to sign-up, then to your private library of indexed repositories.
+- **Queued indexing with live status.** Adding a repo queues a job; the UI shows the stage (queued, cloning, filtering, embedding with a progress bar, indexing).
+- **Hybrid retrieval.** Files are split into line-aware chunks, embedded in batches, searched in Pinecone, then reranked with a free lexical score (matches in file paths and symbol names count extra).
+- **A cheap, useful answer flow.** A LangGraph pipeline classifies the question locally, retrieves, follows import edges in Neo4j, builds a context template for the question type, and makes **one** model call.
+- **Fails soft.** Retries with exponential backoff, a lighter fallback model, then an answer assembled from retrieved code and a stored repo overview, with a plain-language notice.
+- **Guarded by design.** Input validation, secret filtering, per-user and global rate limits, per-user data isolation.
 
-**Asking** (`POST /api/search/stream`): a LangGraph workflow streams its progress back as it runs:
-
-1. **Classifier** decides whether the question is about code, architecture, documentation or bugs.
-2. **Retrieval** finds the most relevant files for the workspace in Pinecone and looks up their metadata in Postgres.
-3. **Specialist agent** does the analysis. The code, documentation and bug-hunter agents call Gemini. The graph agent pulls related files from Neo4j.
-4. **Synthesizer** streams the final answer.
-
-If Gemini's quota runs out, the agents fall back to a plain answer built from the retrieved context instead of failing.
-
-## Tech stack
-
-| Layer | Tech |
-|---|---|
-| Frontend | Next.js 16 (Turbopack), React 19, Tailwind CSS 4, react-markdown |
-| Backend | Python 3.11, FastAPI, Uvicorn, LangGraph, SQLAlchemy, GitPython |
-| AI | Google Gemini (`gemini-2.5-flash` for chat, `gemini-embedding-2` for embeddings) |
-| Data | Pinecone (vectors), Neon Postgres (metadata), Neo4j Aura (graph) |
-
-## Project structure
+## Architecture
 
 ```
-codeintelligence/apps/
-  ai-backend/    FastAPI service
-    main.py           API routes, CORS, startup (creates DB tables)
-    agent_engine.py   LangGraph multi-agent workflow + streaming
-    context_engine.py cross-database retrieval helpers
-    search_engine.py  embeds a query and searches Pinecone
-    cloner.py         clones repos and filters indexable files
-    *_client.py       Gemini, Pinecone, Neo4j and Postgres clients
-    dns_fallback.py   retries failed DNS lookups via public DNS
-  web/           Next.js UI (app/page.js, src/services/codeIntelApi.js)
-scripts/         cross-platform dev and setup helpers
-render.yaml      Render blueprint for the backend
+Next.js (Vercel)  --REST + NDJSON stream-->  FastAPI (Render)
+                                               |-- Postgres (Neon): users, repos, job queue, rate-limit buckets
+                                               |-- Pinecone: one namespace per repository
+                                               |-- Neo4j: Repository -> File, File -[:IMPORTS]-> File
+                                               '-- Gemini: batched embeddings + one answer call per question
 ```
+
+**Indexing** (`POST /api/ingest` returns `202` and a job): a worker thread claims the job from Postgres (`FOR UPDATE SKIP LOCKED`), shallow-clones over https, keeps only safe text files, chunks them, embeds in batches (one API request per 32 chunks), then writes vectors, a deterministic overview, file rows and the import graph. A heartbeat lets a crashed worker's job be re-queued. If the embedding quota runs out midway, the repo is indexed partially and says so.
+
+**Asking** (`POST /api/search/stream`): `classify -> retrieve -> expand -> {code | architecture | docs | bugs} context -> assemble -> generate`. Only `generate` costs tokens, and identical questions are answered from a cache.
 
 ## Run locally
 
 **You need:** Node 20+, Python 3.11, git, and free accounts for [Gemini](https://aistudio.google.com/apikey), [Neon](https://neon.tech), [Pinecone](https://app.pinecone.io) and [Neo4j Aura](https://neo4j.com/cloud/aura-free/).
 
 ```bash
-npm install                 # frontend and root tooling
-npm run setup:backend       # creates the Python venv and installs requirements
+npm install
+npm run setup:backend     # creates the Python venv and installs requirements (including test tools)
 ```
 
-Copy `codeintelligence/apps/ai-backend/.env.example` to `.env` (or `.env.local`) in the same folder and fill it in:
-
-| Variable | Where to get it |
-|---|---|
-| `GEMINI_API_KEY` | Google AI Studio |
-| `DATABASE_URL` | Neon → Connect (any `postgres://` or `postgresql://` string works) |
-| `PINECONE_API_KEY` | Pinecone → API Keys. The index is created automatically on first ingest |
-| `NEO4J_URI`, `NEO4J_USER`, `NEO4J_PASSWORD` | Neo4j Aura credentials file |
-| `PRODUCTION_FRONTEND_URL` | Only for deployment: your Vercel URL, comma-separated if several |
-
-Optional: `PINECONE_INDEX_NAME` (default `code-segments`), `PINECONE_CLOUD` (`aws`) and `PINECONE_REGION` (`us-east-1`).
-
-Start everything:
+Copy `codeintelligence/apps/ai-backend/.env.example` to `.env.local` in the same folder and fill it in. `JWT_SECRET` may stay empty locally (an insecure dev default is used); set it in production.
 
 ```bash
 npm run dev
 ```
 
-- Frontend: http://localhost:3000
-- Backend: http://127.0.0.1:8001 (health check at `/api/health`, interactive docs at `/docs`)
+- App: http://localhost:3000
+- API: http://127.0.0.1:8001 (`/api/health`, interactive docs at `/docs`)
 
-Then enter a workspace ID and a public GitHub URL, click **Index Repository**, and ask away. A small repo such as `https://github.com/octocat/Spoon-Knife` is a good first test.
+Then sign up, add `https://github.com/octocat/Spoon-Knife`, wait for the status to reach done, and ask a question. Tables and columns are created or patched automatically on startup.
 
-To point the frontend at a different backend, set `NEXT_PUBLIC_API_URL` in `codeintelligence/apps/web/.env.local`.
+## Testing without spending API quota
+
+`npm run test:backend` runs 70+ tests entirely offline: SQLite for Postgres, in-memory fakes for Pinecone and Neo4j, and a **local fake Gemini** (`devtools/ai_proxy.py`) in place of the real API.
+
+The proxy can also front a real dev session. It counts every request, can inject failures (to exercise backoff and fallbacks), and enforces a hard request budget:
+
+```bash
+npm run dev:proxy                         # mock mode: deterministic embeddings and canned answers, zero cost
+# then put GEMINI_BASE_URL=http://127.0.0.1:8765 in .env.local and run npm run dev
+# GET http://127.0.0.1:8765/__stats shows requests and approximate tokens per call type
+
+python -m devtools.ai_proxy --mode forward --budget 5   # relay to real Gemini, but stop after 5 requests
+```
+
+## Rate limits and safety
+
+| Guard | Default | Notes |
+|---|---|---|
+| Indexing jobs | 5 per user per hour | Counted only after the request validates; max 2 pending per user |
+| Questions | 30 per user per 10 min | |
+| Sign-in / sign-up | 10 per IP per 10 min | |
+| Gemini requests (all users) | 10 generations and 60 embedding batches per minute | Checked *before* calling the API |
+
+Limits use a sliding window built from Postgres time buckets, serialised with advisory locks (`pg_advisory_xact_lock`), so they hold across threads and server instances. Everything is configurable (see `.env.example`).
+
+Ingestion safety: https URLs on allow-listed hosts only (`github.com` by default); workspace names are validated, and clone paths are re-checked to stay inside the temp folder; clones run with hooks and symlinks disabled and a timeout; files must be small UTF-8 text of known types; `.env`, keys, tokens and files matching secret patterns are never read or embedded; repo text is treated as untrusted data in the prompt.
 
 ## API
 
-| Method | Path | Body | Purpose |
-|---|---|---|---|
-| GET | `/api/health` | | Liveness check |
-| POST | `/api/ingest` | `{repository_url, repository_id}` | Clone, embed and index a repo (re-indexing replaces the old data) |
-| POST | `/api/search/stream` | `{query, repository_id}` | Streamed multi-agent answer |
-| POST | `/api/search` | `{query, repository_id}` | Same, non-streaming: `{answer}` |
+All routes except health and auth need `Authorization: Bearer <token>`.
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/api/auth/signup`, `/api/auth/login` | Returns `{token, user}` |
+| GET | `/api/me` | Current user |
+| GET | `/api/repos` | Your library, with each repo's latest job |
+| DELETE | `/api/repos/{name}` | Remove a repo and its vectors and graph |
+| POST | `/api/ingest` | `{repository_url, repository_id}` queues a job (`202`) |
+| GET | `/api/ingest/jobs/{id}` | Job stage, progress, error |
+| POST | `/api/search/stream` | NDJSON events: `status`, `notice`, `sources`, `token`, `error`, `done` |
+| POST | `/api/search` | Non-streaming `{answer, sources, notices}` |
 
 ## Deploy
 
-**Backend on Render:** create a Blueprint from this repo (it reads `render.yaml`), or a Web Service with root directory `codeintelligence/apps/ai-backend`, build `pip install -r requirements.txt`, start `uvicorn main:app --host 0.0.0.0 --port $PORT` and health check `/api/health`. Add the environment variables above.
+**Backend on Render:** create a Blueprint from this repo (`render.yaml`) and fill in the secret env vars; `JWT_SECRET` is generated for you. Set `PRODUCTION_FRONTEND_URL` to your Vercel URL. The API runs the indexing worker in-process, and the Postgres queue means more instances are safe.
 
-**Frontend on Vercel:** import the repo with root directory `codeintelligence/apps/web` and set `NEXT_PUBLIC_API_URL` to your Render URL. Redeploy after changing it, since the value is baked in at build time.
+**Frontend on Vercel:** root directory `codeintelligence/apps/web`, with `NEXT_PUBLIC_API_URL` set to the Render URL. Redeploy after changing it.
 
 Render's free tier sleeps when idle, so the first request can take 30-60 seconds.
 
+## Project layout
+
+```
+codeintelligence/apps/ai-backend/
+  main.py            routes, CORS, startup (tables + worker)
+  auth.py            bcrypt + signed tokens        validation.py   every user-facing input check
+  jobs.py            Postgres queue + worker       ingestion.py    clone -> chunk -> embed -> index
+  ratelimit.py       sliding window + advisory locks
+  agent_engine.py    LangGraph flow + streaming    llm.py          fallback ladder (budget, retries, model, extractive)
+  search_engine.py   hybrid retrieval              chunker.py / imports.py / overview.py
+  cloner.py          hardened clone + file filter  gemini_client.py / embedding_client.py
+  *_client.py        Postgres, Pinecone, Neo4j     dns_fallback.py  public-DNS retry for restrictive networks
+  devtools/ai_proxy.py   fake / metered Gemini     tests/           offline test suite
+codeintelligence/apps/web/
+  app/page.js        landing page    app/{login,signup}/   auth    app/app/page.js   workspace
+  src/components/CodeConstellation.jsx   the Three.js scene
+scripts/             cross-platform dev, setup and test helpers
+```
+
 ## Limits to know about
 
-- Only **public** repositories are supported.
-- Each file gets **one** embedding (its first 8,000 characters), and answers use the **top 2** matching files. Questions about a specific function inside a big file may miss detail.
-- Indexing waits about 5 seconds per file to respect Gemini's free-tier quota, so large repos take a while. It runs as a single long request.
-- The Neo4j graph currently holds repository and file nodes only (it does not parse imports or calls yet).
+- Public repositories only. At most 400 files, 200 KB per file and 400 chunks are indexed; the rest is reported as skipped.
+- Login tokens live in `localStorage` (simple and works across Vercel and Render); an httpOnly cookie would be the hardening step for a public launch.
+- The in-process worker shares the API's CPU; a separate worker service is the next scale step. Import extraction covers Python and JS/TS only.
 
 ## Troubleshooting
 
-- **Port 8000 is in use** (Docker Desktop uses it): that is why the backend runs on 8001.
-- **"Failed to fetch" in the browser:** the backend is down, or an old backend process still holds port 8001. Check `netstat -ano | findstr :8001` and end stale `python.exe` processes. When stopping `npm run dev`, press `Y` at "Terminate batch job".
-- **Database hostnames do not resolve** (some routers and ISPs refuse certain cloud hostnames): the backend retries through Google and Cloudflare DNS automatically (`dns_fallback.py`), with no system changes needed.
-- **Neo4j "Unable to retrieve routing information":** usually a missing certificate authority on Windows. The backend already uses the `certifi` bundle. Also check that your Aura instance is running, since free instances pause when idle.
+- **Port 8000 is in use** (Docker Desktop uses it): the backend runs on 8001.
+- **"Failed to fetch":** the backend is down, or an old backend process still holds port 8001 (`netstat -ano | findstr :8001`). Press `Y` at "Terminate batch job" when stopping `npm run dev`.
+- **Database host does not resolve:** the backend retries through Google and Cloudflare DNS automatically (`dns_fallback.py`).
+- **Neo4j "Unable to retrieve routing information":** the backend uses the `certifi` CA bundle for Windows trust-store gaps; also check that your Aura instance is running (free instances pause when idle).

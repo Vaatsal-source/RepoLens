@@ -7,46 +7,56 @@ _here = Path(__file__).parent
 load_dotenv(_here / ".env.local")
 load_dotenv(_here / ".env")
 
-import dns_fallback
+import dns_fallback  # noqa: E402
 
 dns_fallback.install()
 
-import os
-import sys
-import time
-import traceback
-from contextlib import asynccontextmanager
+import json  # noqa: E402
+import os  # noqa: E402
+from contextlib import asynccontextmanager  # noqa: E402
+from datetime import datetime  # noqa: E402
 
-from fastapi import FastAPI, HTTPException
-from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import StreamingResponse
-from pydantic import BaseModel
+from fastapi import Depends, FastAPI, HTTPException, Request  # noqa: E402
+from fastapi.middleware.cors import CORSMiddleware  # noqa: E402
+from fastapi.responses import StreamingResponse  # noqa: E402
+from pydantic import BaseModel  # noqa: E402
+from sqlalchemy.exc import IntegrityError  # noqa: E402
 
-from agent_engine import CodeIntelAgent, CodeIntelAgenticPlatform
-from cloner import RepositoryManager
-from context_engine import UnifiedContextEngine
-from graph_client import GraphDBClient
-from models import FileMetadata, Repository
-from postgres_client import PostgresClient
-from vector_client import VectorDBClient
+import auth  # noqa: E402
+import config  # noqa: E402
+import ingestion  # noqa: E402
+import jobs  # noqa: E402
+import ratelimit  # noqa: E402
+import services  # noqa: E402
+import validation  # noqa: E402
+from agent_engine import CodeIntelAgenticPlatform  # noqa: E402
+from models import IngestionJob, Repository, User  # noqa: E402
+from postgres_client import PostgresClient, session_scope  # noqa: E402
 
+_worker = None
 
 
 @asynccontextmanager
 async def lifespan(_app: FastAPI):
-    # Create the Postgres tables on first boot so a fresh database works out of the box.
+    global _worker
+    if config.IS_PRODUCTION and not config.JWT_SECRET:
+        raise RuntimeError("JWT_SECRET must be set in production.")
     PostgresClient().init_tables()
+    if config.WORKER_ENABLED:
+        _worker = jobs.Worker(ingestion.process_job)
+        _worker.start()
     yield
+    if _worker:
+        _worker.stop()
+    try:
+        services.get("graph").close()
+    except Exception:  # noqa: BLE001
+        pass
 
 
-app = FastAPI(title="CodeIntel Agentic Backend", version="2.0.0", lifespan=lifespan)
+app = FastAPI(title="RepoLens API", version="3.0.0", lifespan=lifespan)
 
-allowed_origins = [
-    "http://localhost:3000",
-    "http://127.0.0.1:3000",
-]
-
-# Comma-separated list of extra allowed origins (e.g. the Vercel URL). No trailing slash needed.
+allowed_origins = ["http://localhost:3000", "http://127.0.0.1:3000"]
 for origin in os.getenv("PRODUCTION_FRONTEND_URL", "").split(","):
     origin = origin.strip().rstrip("/")
     if origin:
@@ -55,16 +65,25 @@ for origin in os.getenv("PRODUCTION_FRONTEND_URL", "").split(","):
 app.add_middleware(
     CORSMiddleware,
     allow_origins=allowed_origins,
-    allow_credentials=True,
+    allow_credentials=False,  # bearer tokens, not cookies
     allow_methods=["*"],
     allow_headers=["*"],
+    expose_headers=["Retry-After"],
 )
 
-# Gemini embedding inputs are token-limited; very large files are truncated before embedding.
-MAX_EMBED_CHARS = 8000
+platform = CodeIntelAgenticPlatform()
 
-context_engine = UnifiedContextEngine()
-agentic_platform = CodeIntelAgenticPlatform()
+
+# ---------------------------------------------------------------- schemas
+class SignupRequest(BaseModel):
+    email: str
+    password: str
+    display_name: str
+
+
+class LoginRequest(BaseModel):
+    email: str
+    password: str
 
 
 class IngestRequest(BaseModel):
@@ -74,188 +93,181 @@ class IngestRequest(BaseModel):
 
 class SearchRequest(BaseModel):
     query: str
-    repository_id: str | None = None
+    repository_id: str
 
 
-def clean_required_text(value: str, field_name: str) -> str:
-    cleaned = str(value or "").strip()
-    if not cleaned:
-        raise HTTPException(status_code=400, detail=f"{field_name} is required.")
-    return cleaned
+def _bad_request(exc: validation.ValidationError):
+    raise HTTPException(status_code=400, detail=str(exc))
 
 
+def _owned_ready_repo(user: User, slug: str) -> Repository:
+    try:
+        slug = validation.normalize_slug(slug)
+    except validation.ValidationError as exc:
+        _bad_request(exc)
+    with session_scope() as session:
+        repo = session.get(Repository, jobs.internal_repo_id(user.id, slug))
+        if repo is None or repo.user_id != user.id:
+            raise HTTPException(status_code=404, detail="That workspace doesn't exist in your library.")
+        if repo.indexed_at is None:
+            raise HTTPException(status_code=409, detail="This workspace is still being indexed. Wait for it to finish.")
+        return repo
+
+
+def _repo_dict(repo: Repository, latest_job: IngestionJob = None) -> dict:
+    return {
+        "id": repo.name, "url": repo.clone_url, "status": repo.status, "file_count": repo.file_count or 0,
+        "indexed_at": repo.indexed_at.isoformat() if repo.indexed_at else None,
+        "latest_job": jobs.job_to_dict(latest_job) if latest_job else None,
+    }
+
+
+# ---------------------------------------------------------------- health
 @app.get("/api/health")
 def health_check():
-    return {"status": "healthy", "engine": "CodeIntel LangGraph Multi-Agent Stack"}
+    return {"status": "healthy", "engine": "RepoLens"}
+
+
+# ---------------------------------------------------------------- auth
+@app.post("/api/auth/signup", status_code=201)
+def signup(payload: SignupRequest, request: Request):
+    ratelimit.enforce(f"auth:ip:{ratelimit.client_ip(request)}", *config.RL_AUTH, message="Too many sign-up attempts.")
+    try:
+        email = validation.normalize_email(payload.email)
+        password = validation.validate_password(payload.password)
+        name = validation.validate_display_name(payload.display_name)
+    except validation.ValidationError as exc:
+        _bad_request(exc)
+    try:
+        with session_scope() as session:
+            user = User(email=email, password_hash=auth.hash_password(password), display_name=name, last_login_at=datetime.utcnow())
+            session.add(user)
+            session.flush()
+            result = {"token": auth.create_token(user.id), "user": auth.public_user(user)}
+    except IntegrityError:
+        raise HTTPException(status_code=409, detail="An account with this email already exists. Try signing in.")
+    return result
+
+
+@app.post("/api/auth/login")
+def login(payload: LoginRequest, request: Request):
+    ratelimit.enforce(f"auth:ip:{ratelimit.client_ip(request)}", *config.RL_AUTH, message="Too many sign-in attempts.")
+    try:
+        email = validation.normalize_email(payload.email)
+    except validation.ValidationError:
+        raise HTTPException(status_code=401, detail="Incorrect email or password.")
+    with session_scope() as session:
+        user = session.query(User).filter_by(email=email).first()
+        if not auth.verify_password(payload.password[:200], user.password_hash if user else None):
+            raise HTTPException(status_code=401, detail="Incorrect email or password.")
+        user.last_login_at = datetime.utcnow()
+        return {"token": auth.create_token(user.id), "user": auth.public_user(user)}
+
+
+@app.get("/api/me")
+def me(user: User = auth.CurrentUser):
+    return auth.public_user(user)
+
+
+# ---------------------------------------------------------------- repositories & ingestion
+@app.get("/api/repos")
+def list_repos(user: User = auth.CurrentUser):
+    with session_scope() as session:
+        repos = session.query(Repository).filter_by(user_id=user.id).order_by(Repository.created_at.desc()).all()
+        latest = {}
+        for job in session.query(IngestionJob).filter_by(user_id=user.id).order_by(IngestionJob.created_at.asc()):
+            latest[job.repository_id] = job
+        return [_repo_dict(r, latest.get(r.id)) for r in repos]
+
+
+@app.delete("/api/repos/{slug}", status_code=204)
+def delete_repo(slug: str, user: User = auth.CurrentUser):
+    repo = _owned_ready_repo_or_any(user, slug)
+    if jobs.pending_count_for(user.id, repo.id):
+        raise HTTPException(status_code=409, detail="This workspace is being indexed. Delete it after it finishes.")
+    for name in ("vector", "graph"):
+        try:
+            client = services.get(name)
+            (client.delete_repository_vectors if name == "vector" else client.delete_repository)(repo.id)
+        except Exception as exc:  # noqa: BLE001
+            print(f"Cleanup of {name} for {repo.id} failed: {exc}")
+    with session_scope() as session:
+        session.query(IngestionJob).filter_by(repository_id=repo.id).delete()
+        session.delete(session.get(Repository, repo.id))
+
+
+def _owned_ready_repo_or_any(user: User, slug: str) -> Repository:
+    try:
+        slug = validation.normalize_slug(slug)
+    except validation.ValidationError as exc:
+        _bad_request(exc)
+    with session_scope() as session:
+        repo = session.get(Repository, jobs.internal_repo_id(user.id, slug))
+        if repo is None or repo.user_id != user.id:
+            raise HTTPException(status_code=404, detail="That workspace doesn't exist in your library.")
+        return repo
+
+
+@app.post("/api/ingest", status_code=202)
+def ingest_repository(payload: IngestRequest, user: User = auth.CurrentUser):
+    try:
+        slug = validation.normalize_slug(payload.repository_id)
+        url = validation.normalize_repo_url(payload.repository_url)
+    except validation.ValidationError as exc:
+        _bad_request(exc)
+
+    repo_id = jobs.internal_repo_id(user.id, slug)
+    with session_scope() as session:
+        if jobs.pending_count(session, user.id, repo_id):
+            raise HTTPException(status_code=409, detail="This workspace is already queued or being indexed.")
+        if jobs.pending_count(session, user.id) >= config.MAX_PENDING_JOBS_PER_USER:
+            raise HTTPException(status_code=429, detail="You already have indexing jobs in progress. Wait for one to finish.", headers={"Retry-After": "60"})
+
+    # Counted only once the request is otherwise valid, so typos don't burn the user's hourly allowance.
+    ratelimit.enforce(f"ingest:user:{user.id}", *config.RL_INGEST, message="You've reached the indexing limit.")
+
+    with session_scope() as session:
+        job = jobs.enqueue(session, user, slug, url)
+        return {"job": jobs.job_to_dict(job)}
+
+
+@app.get("/api/ingest/jobs/{job_id}")
+def get_job(job_id: str, user: User = auth.CurrentUser):
+    with session_scope() as session:
+        job = session.get(IngestionJob, job_id)
+        if job is None or job.user_id != user.id:
+            raise HTTPException(status_code=404, detail="Job not found.")
+        return jobs.job_to_dict(job)
+
+
+# ---------------------------------------------------------------- questions
+def _guard_question(payload: SearchRequest, user: User):
+    try:
+        query = validation.validate_question(payload.query)
+    except validation.ValidationError as exc:
+        _bad_request(exc)
+    repo = _owned_ready_repo(user, payload.repository_id)
+    ratelimit.enforce(f"chat:user:{user.id}", *config.RL_CHAT, message="You're asking questions faster than the limit allows.")
+    return query, repo
 
 
 @app.post("/api/search/stream")
-async def semantic_code_stream(payload: SearchRequest):
-    """
-    Streams multi-agent reasoning while requiring an explicit workspace scope.
-    """
-    query = clean_required_text(payload.query, "query")
-    repository_id = clean_required_text(payload.repository_id, "repository_id")
-    print(f"Received stream query='{query}' workspace='{repository_id}'")
+async def semantic_code_stream(payload: SearchRequest, user: User = auth.CurrentUser):
+    query, repo = _guard_question(payload, user)
 
-    async def safe_token_generator():
+    async def events():
         try:
-            generator = agentic_platform.stream_agentic_tokens(
-                user_query=query,
-                repository_id=repository_id,
-            )
+            async for event in platform.astream(query, repo.id):
+                yield json.dumps(event) + "\n"
+        except Exception as exc:  # noqa: BLE001 - the stream must end with a readable error, not a dropped socket
+            print(f"Stream failure: {exc!r}")
+            yield json.dumps({"type": "error", "text": "Something went wrong while answering. Please try again."}) + "\n"
+            yield json.dumps({"type": "done"}) + "\n"
 
-            async for token in generator:
-                yield token
-
-        except Exception as stream_err:
-            print("\nCRITICAL CRASH DETECTED INSIDE AGENTIC GENERATOR:", file=sys.stderr)
-            traceback.print_exc(file=sys.stderr)
-            print("------------------------------------------------------\n")
-            yield f"Backend Agent Engine Exception: {str(stream_err)}"
-
-    return StreamingResponse(safe_token_generator(), media_type="text/event-stream")
+    return StreamingResponse(events(), media_type="application/x-ndjson")
 
 
 @app.post("/api/search")
-def semantic_code_search(payload: SearchRequest):
-    """
-    Backward compatible non-streaming search route with workspace isolation.
-    """
-    try:
-        query = clean_required_text(payload.query, "query")
-        repository_id = clean_required_text(payload.repository_id, "repository_id")
-        agent = CodeIntelAgent()
-        answer = agent.answer_with_context(
-            user_query=query,
-            repository_id=repository_id,
-        )
-        return {"answer": answer}
-    except HTTPException:
-        raise
-    except Exception as exc:
-        raise HTTPException(status_code=500, detail=f"Agent runtime error: {str(exc)}")
-
-
-@app.post("/api/ingest")
-def ingest_repository(payload: IngestRequest):
-    cloner = RepositoryManager()
-    pg_client = PostgresClient()
-    v_client = VectorDBClient()
-    g_client = GraphDBClient()
-
-    repo_path = None
-    session = None
-
-    try:
-        repository_url = clean_required_text(payload.repository_url, "repository_url")
-        repository_id = clean_required_text(payload.repository_id, "repository_id")
-
-        v_client.init_collection(vector_size=context_engine.search_engine.embedder.dimension)
-
-        repo_path = cloner.clone_repo(repository_url, repository_id)
-        files = cloner.extract_source_files(repo_path)
-
-        session = pg_client.get_session()
-        existing_repo = session.query(Repository).filter_by(id=repository_id).first()
-        if existing_repo:
-            session.delete(existing_repo)
-            session.commit()
-
-        v_client.delete_repository_vectors(repository_id)
-        try:
-            g_client.delete_repository(repository_id)
-        except Exception as graph_cleanup_err:
-            print(f"Graph cleanup skipped for '{repository_id}': {graph_cleanup_err}")
-
-        new_repo = Repository(
-            id=repository_id,
-            name=repository_id,
-            clone_url=repository_url,
-        )
-        session.add(new_repo)
-
-        print(f"Processing embeddings for {len(files)} source files...")
-        indexed_count = 0
-        skipped_files = []
-
-        for index, file in enumerate(files):
-            if index > 0:
-                time.sleep(5)
-
-            max_retries = 3
-            ai_vector = None
-
-            for attempt in range(max_retries):
-                try:
-                    ai_vector = context_engine.search_engine.embedder.get_embedding(file["content"][:MAX_EMBED_CHARS])
-                    break
-                except Exception as embed_err:
-                    error_msg = str(embed_err)
-                    is_quota_error = "429" in error_msg or "RESOURCE_EXHAUSTED" in error_msg
-
-                    if is_quota_error and attempt < max_retries - 1:
-                        wait_time = 15 * (attempt + 1)
-                        print(
-                            f"Gemini quota hit on file {index + 1}. "
-                            f"Retrying in {wait_time} seconds..."
-                        )
-                        time.sleep(wait_time)
-                        continue
-
-                    if is_quota_error:
-                        print(f"Gemini quota exhausted for {file['relative_path']}; skipping.")
-                        skipped_files.append(file["relative_path"])
-                        break
-
-                    raise embed_err
-
-            if not ai_vector:
-                continue
-
-            db_file = FileMetadata(
-                repository_id=repository_id,
-                relative_path=file["relative_path"],
-                file_extension=file["extension"],
-            )
-            session.add(db_file)
-
-            vector_metadata = {
-                "repository_id": repository_id,
-                "file_path": file["relative_path"],
-                "content_snippet": file["content"][:500],
-            }
-            v_client.upsert_code_block(
-                point_id=v_client.make_point_id(repository_id, file["relative_path"]),
-                vector=ai_vector,
-                metadata=vector_metadata,
-            )
-
-            g_client.create_file_node(repo_id=repository_id, file_path=file["relative_path"])
-            indexed_count += 1
-            print(f"Indexed {file['relative_path']} ({index + 1}/{len(files)})")
-
-        session.commit()
-        return {
-            "status": "success",
-            "repository_id": repository_id,
-            "files_indexed": indexed_count,
-            "files_discovered": len(files),
-            "files_skipped": skipped_files,
-        }
-
-    except HTTPException:
-        if session:
-            session.rollback()
-        raise
-    except Exception as exc:
-        if session:
-            session.rollback()
-        print("\nINGESTION CRASH TRACEBACK:", file=sys.stderr)
-        traceback.print_exc(file=sys.stderr)
-        print("-----------------------------------\n")
-        raise HTTPException(status_code=500, detail=f"Ingestion engine failure: {str(exc)}")
-    finally:
-        if session:
-            session.close()
-        cloner.cleanup(repo_path)
+def semantic_code_search(payload: SearchRequest, user: User = auth.CurrentUser):
+    query, repo = _guard_question(payload, user)
+    return platform.answer(query, repo.id)

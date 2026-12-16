@@ -1,101 +1,99 @@
-// 1. CRITICAL: Strip any trailing slashes from the environment variable if present
-const rawUrl = process.env.NEXT_PUBLIC_API_URL || 'http://127.0.0.1:8001';
-const API_BASE_URL = rawUrl.endsWith('/') ? rawUrl.slice(0, -1) : rawUrl;
+import { getToken } from "../lib/session";
 
-/**
- * Streams a target Git repository into the multi-model indexing pipeline.
- * @param {string} repoUrl - The public GitHub repository clone address
- * @param {string} repoId - A unique tracking identifier string for the workspace
- */
-export const ingestRepository = async (repoUrl, repoId) => {
-  try {
-    // FIXED: Appended missing /api prefix to match main.py router pathing
-    const response = await fetch(`${API_BASE_URL}/api/ingest`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        repository_url: repoUrl.trim(),
-        repository_id: repoId.trim(),
-      }),
-    });
+const rawUrl = process.env.NEXT_PUBLIC_API_URL || "http://127.0.0.1:8001";
+export const API_BASE_URL = rawUrl.replace(/\/+$/, "");
 
-    if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || 'Ingestion engine failed.');
-    }
-
-    return await response.json();
-  } catch (error) {
-    console.error('❌ Ingestion Network Error:', error);
-    throw error;
+export class ApiError extends Error {
+  constructor(message, status, retryAfter) {
+    super(message);
+    this.status = status;
+    this.retryAfter = retryAfter ?? null;
   }
-};
+}
 
-/**
- * Legacy synchronous codebase search.
- * @param {string} userQuery - The conversational code exploration request string
- * @param {string} repoId - The tracking identifier string for the current active workspace
- */
-export const searchCodebase = async (userQuery, repoId) => {
-  try {
-    const response = await fetch(`${API_BASE_URL}/api/search`, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        query: userQuery.trim(),
-        repository_id: repoId.trim(), // FIXED: Scopes vector search to current active repo
-      }),
-    });
-
-    if (!response.ok) {
-      const errorData = await response.json();
-      throw new Error(errorData.detail || 'Search routing failed.');
-    }
-
-    return await response.json(); // Returns: { answer: "..." }
-  } catch (error) {
-    console.error('❌ Search Network Error:', error);
-    throw error;
+async function request(path, { method = "GET", body, auth = true, signal } = {}) {
+  const headers = { "Content-Type": "application/json" };
+  if (auth) {
+    const token = getToken();
+    if (token) headers.Authorization = `Bearer ${token}`;
   }
-};
-
-/**
- * Exposes raw stream connection channel directly to UI layouts for seamless ingestion.
- * @param {string} userQuery - The conversational code exploration request string
- * @param {string} repoId - The tracking identifier string for the current active workspace
- */
-export const searchCodebaseStream = async (userQuery, repoId) => {
-  // FIXED: Added repoId argument and packed it inside the body payload
-  const response = await fetch(`${API_BASE_URL}/api/search/stream`, {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify({
-      query: userQuery.trim(),
-      repository_id: repoId.trim(), // FIXED: Injects active tracking context to avoid backend data leaks
-    }),
-  });
-
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}${path}`, { method, headers, signal, body: body ? JSON.stringify(body) : undefined });
+  } catch {
+    throw new ApiError("Can't reach the server. Check that the backend is running, then try again.", 0);
+  }
+  if (response.status === 204) return null;
+  let data = null;
+  try {
+    data = await response.json();
+  } catch {
+    /* non-JSON error body */
+  }
   if (!response.ok) {
-    throw new Error('Streaming connection dropped by agent coordinator.');
+    const detail = typeof data?.detail === "string" ? data.detail : Array.isArray(data?.detail) ? "Please check the fields and try again." : "Something went wrong. Please try again.";
+    throw new ApiError(detail, response.status, Number(response.headers.get("Retry-After")) || null);
   }
+  return data;
+}
 
-  return response;
-};
+export const signup = (email, password, displayName) =>
+  request("/api/auth/signup", { method: "POST", auth: false, body: { email, password, display_name: displayName } });
+export const login = (email, password) => request("/api/auth/login", { method: "POST", auth: false, body: { email, password } });
+export const getMe = () => request("/api/me");
+
+export const listRepos = () => request("/api/repos");
+export const deleteRepo = (id) => request(`/api/repos/${encodeURIComponent(id)}`, { method: "DELETE" });
+export const enqueueIngest = (repositoryUrl, repositoryId) =>
+  request("/api/ingest", { method: "POST", body: { repository_url: repositoryUrl.trim(), repository_id: repositoryId.trim() } });
+export const getJob = (jobId) => request(`/api/ingest/jobs/${jobId}`);
 
 /**
- * Verifies if the FastAPI instance is awake and running.
+ * Streams an answer as newline-delimited JSON events:
+ * status | notice | sources | token | error | done
  */
-export const checkBackendHealth = async () => {
+export async function streamAnswer(query, repositoryId, onEvent, signal) {
+  const token = getToken();
+  let response;
+  try {
+    response = await fetch(`${API_BASE_URL}/api/search/stream`, {
+      method: "POST",
+      signal,
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ query: query.trim(), repository_id: repositoryId }),
+    });
+  } catch (err) {
+    if (err.name === "AbortError") return;
+    throw new ApiError("Can't reach the server. Check that the backend is running, then try again.", 0);
+  }
+  if (!response.ok) {
+    let detail = "Something went wrong. Please try again.";
+    try { detail = (await response.json()).detail || detail; } catch { /* keep default */ }
+    throw new ApiError(typeof detail === "string" ? detail : "Please check your question and try again.", response.status, Number(response.headers.get("Retry-After")) || null);
+  }
+  const reader = response.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { value, done } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let newline;
+    while ((newline = buffer.indexOf("\n")) >= 0) {
+      const line = buffer.slice(0, newline).trim();
+      buffer = buffer.slice(newline + 1);
+      if (line) {
+        try { onEvent(JSON.parse(line)); } catch { /* ignore a malformed line */ }
+      }
+    }
+  }
+}
+
+export async function checkBackendHealth() {
   try {
     const response = await fetch(`${API_BASE_URL}/api/health`);
     return response.ok;
   } catch {
     return false;
   }
-};
+}

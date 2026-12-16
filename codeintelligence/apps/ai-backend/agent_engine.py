@@ -1,522 +1,308 @@
-import os
-import time
+"""LangGraph workflow for answering questions about an indexed repository.
+
+    classify -> retrieve -> expand -> (code | architecture | docs | bugs context) -> assemble -> [generate]
+
+Every node before `generate` is free: classification is local, retrieval is one embedding call plus a
+vector query, the graph expansion is a Neo4j lookup, and the context builders only format text. The graph
+therefore spends exactly one LLM request per question (and zero for repeats, via the answer cache).
+Each node degrades instead of failing: no quota -> keyword file matching, no graph -> skip expansion,
+no LLM -> extractive answer from the pre-extracted repository overview and retrieved code.
+"""
 import asyncio
-from typing import List, Dict, Any, Literal
-from typing_extensions import TypedDict
-from google import genai
-from google.genai import types
-from dotenv import load_dotenv
+import re
+from collections import OrderedDict
+from typing import Any, Dict, List, Literal, TypedDict
 
-# LangGraph compilation layers
-from langgraph.graph import StateGraph, END
+from langgraph.graph import END, StateGraph
 
-# Cross-Engine Context Connections
-from context_engine import UnifiedContextEngine
+import config
+import search_engine
+import services
+from gemini_client import LLMUnavailable, QuotaExhausted
+from llm import LLM, SYSTEM_PROMPT
+from postgres_client import session_scope
+from models import FileMetadata, Repository
+from search_engine import tokenize
 
-load_dotenv()
 
-# =====================================================================
-# 1. AGENTIC STATE VECTOR MATRIX DEFINITION
-# =====================================================================
-class RepoState(TypedDict):
+class RepoState(TypedDict, total=False):
     user_query: str
-    query_type: Literal["code", "architecture", "documentation", "bug_hunt"]
-    target_file: str
     repository_id: str
+    repository_name: str
     repo_url: str
-    code_snippets: List[Dict[str, Any]]
-    graph_paths: List[str]
-    analysis_findings: List[str]
-    final_answer: str
+    overview: str
+    indexed_at: str
+    query_type: Literal["code", "architecture", "documentation", "bug_hunt"]
+    chunks: List[Dict[str, Any]]
+    neighbors: Dict[str, Any]
+    fallback_files: List[str]
+    context: str
+    focus: str
+    prompt: str
+    sources: List[Dict[str, Any]]
+    notices: List[str]
+    answer: str
+    degraded: bool
+    stream: bool
 
-# =====================================================================
-# 2. CORE PLATFORM ORCHESTRATOR
-# =====================================================================
+
+_ANSWER_CACHE = OrderedDict()  # (repo, indexed_at, question) -> answer text
+
+
+def _cache_key(state) -> tuple:
+    return (state["repository_id"], state.get("indexed_at", ""), re.sub(r"\s+", " ", state["user_query"].lower()).strip())
+
+
+_TYPE_HINTS = {
+    "bug_hunt": ("bug", "issue", "error", "broken", "wrong", "vulnerab", "security", "smell", "dead code", "leak", "race", "fix", "crash", "performance", "slow"),
+    "architecture": ("architecture", "structure", "depend", "flow", "diagram", "module", "layer", "imports", "connected", "relationship", "design", "how is", "organized"),
+    "documentation": ("what is", "what does this", "readme", "overview", "summary", "summarize", "about", "setup", "install", "run this", "getting started", "explain the repo", "purpose"),
+}
+
+
+def classify_query(query: str) -> str:
+    """Keyword intent scoring. Free, instant, and good enough to pick a context template."""
+    lowered = query.lower()
+    scores = {kind: sum(lowered.count(h) for h in hints) for kind, hints in _TYPE_HINTS.items()}
+    best, score = max(scores.items(), key=lambda kv: kv[1])
+    return best if score else "code"
+
+
+def _fence(text: str) -> str:
+    return text.replace("</file>", "<\\/file>").replace("</repository>", "<\\/repository>")
+
+
+def _format_chunks(chunks: list, limit: int) -> str:
+    blocks = []
+    for c in chunks[:limit]:
+        symbols = f' symbols="{c["symbols"]}"' if c.get("symbols") else ""
+        blocks.append(
+            f'<file path="{c["file_path"]}" lines="{c["start_line"]}-{c["end_line"]}"{symbols}>\n{_fence(c["snippet"])}\n</file>'
+        )
+    return "\n".join(blocks)
+
+
+def _format_neighbors(neighbors: dict) -> str:
+    lines = []
+    for path, info in neighbors.items():
+        if info.get("imports"):
+            lines.append(f"{path} imports: {', '.join(info['imports'])}")
+        if info.get("imported_by"):
+            lines.append(f"{path} is imported by: {', '.join(info['imported_by'])}")
+    return "\n".join(lines)
+
+
 class CodeIntelAgenticPlatform:
-    def __init__(self, model_name="gemini-2.5-flash"):
-        self.model_name = model_name
-        self.fallback_model = "gemini-2.5-flash-lite"
-        self.context_engine = UnifiedContextEngine()
-        
-        api_key = os.getenv("GEMINI_API_KEY")
-        if not api_key:
-            raise ValueError("❌ GEMINI_API_KEY is missing from your .env file!")
-        
-        self.client = genai.Client(api_key=api_key)
-        self.graph = self._compile_agentic_workflow()
+    def __init__(self, llm: LLM = None):
+        self.llm = llm or LLM()
+        self.graph = self._compile()
 
-    def _call_llm_with_retry(self, contents, system_instruction=None, temperature=0.2, is_stream=False, max_retries=5, model_override=None):
-        """
-        Executes Gemini API requests with exponential backoff 
-        to handle 429 RESOURCE_EXHAUSTED seamlessly.
-        """
-        config = types.GenerateContentConfig(temperature=temperature)
-        if system_instruction:
-            config.system_instruction = system_instruction
-            
-        target_model = model_override or self.model_name
-        delay = 1.0  # Base delay in seconds
-        
-        for attempt in range(max_retries):
-            try:
-                if is_stream:
-                    return self.client.models.generate_content_stream(
-                        model=target_model, contents=contents, config=config
-                    )
-                else:
-                    return self.client.models.generate_content(
-                        model=target_model, contents=contents, config=config
-                    )
-            except Exception as e:
-                # Check if it's a rate limit error
-                if "429" in str(e) or "RESOURCE_EXHAUSTED" in str(e):
-                    if attempt == max_retries - 1:
-                        raise e
-                    print(f"⚠️ Rate limit hit (429). Retrying in {delay}s (Attempt {attempt + 1}/{max_retries})...")
-                    time.sleep(delay)
-                    delay *= 2  # Exponential backoff
-                else:
-                    raise e
+    # ------------------------------------------------------------------ nodes
+    def classify(self, state: RepoState):
+        return {"query_type": classify_query(state["user_query"]), "notices": []}
 
-    def _is_rate_limit_error(self, exc) -> bool:
-        message = str(exc)
-        return "429" in message or "RESOURCE_EXHAUSTED" in message
-
-    def _local_query_classifier(self, user_query: str) -> str:
-        query = str(user_query or "").lower()
-        if any(term in query for term in ["bug", "issue", "error", "broken", "dead", "smell", "performance"]):
-            return "bug_hunt"
-        if any(term in query for term in ["architecture", "structure", "dependency", "dependencies", "flow", "graph"]):
-            return "architecture"
-        if any(term in query for term in ["document", "readme", "summary", "about", "setup", "explain"]):
-            return "documentation"
-        return "code"
-
-    def _fallback_findings(self, state: RepoState, label: str) -> str:
-        snippets = state.get("code_snippets", [])
-        if not snippets:
-            return (
-                f"{label}: No scoped vector context was found for repository "
-                f"'{state.get('repository_id') or 'Unknown'}'. Re-index this workspace, "
-                "then ask again with the same repository id selected."
-            )
-
-        files = ", ".join(match.get("file_path", "Unknown") for match in snippets)
-        return (
-            f"{label}: Gemini quota is currently exhausted, so I am using retrieved "
-            f"context only. Relevant scoped files for repository "
-            f"'{state.get('repository_id') or 'Unknown'}': {files}."
-        )
-
-    def _quota_fallback_answer(self, state: RepoState) -> str:
-        snippets = state.get("code_snippets", [])
-        findings = "\n\n".join(state.get("analysis_findings", []))
-        if not snippets:
-            return (
-                "Gemini quota is exhausted, and I could not find scoped repository "
-                f"context for '{state.get('repository_id') or 'Unknown'}'. Please confirm "
-                "the workspace was indexed successfully and that the active repo id matches it."
-            )
-
-        file_lines = []
-        for match in snippets:
-            snippet = (match.get("snippet") or "").strip().replace("\n", " ")
-            if len(snippet) > 240:
-                snippet = snippet[:240] + "..."
-            file_lines.append(f"- {match.get('file_path')}: {snippet}")
-
-        return (
-            "Gemini quota is exhausted, so this is a local fallback answer based on "
-            "the retrieved repository context only.\n\n"
-            f"Repository: {state.get('repository_id') or 'Unknown'}\n"
-            f"Question: {state.get('user_query')}\n\n"
-            f"{findings}\n\n"
-            "Most relevant files:\n"
-            + "\n".join(file_lines)
-        )
-
-    # =====================================================================
-    # 3. WORKER NODE IMPLEMENTATIONS (THE AGENT MATRIX)
-    # =====================================================================
-    
-    def query_classifier(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 1: Evaluates user intent to map explicit system execution paths."""
-        print("🧠 [Agent 1: Query Classifier] Evaluating structural intent...")
-        prompt = f"""
-        Analyze the following user question about a codebase and classify it into exactly ONE category:
-        - 'code': For specific code implementation questions, variable lookups, or file specifics.
-        - 'architecture': For high-level patterns, module links, dependencies, and file relationships.
-        - 'documentation': For writing descriptions, setup steps, README layouts, or high-level summaries.
-        - 'bug_hunt': For identifying issues, code smells, performance blockers, or dead files.
-
-        User Question: "{state['user_query']}"
-        
-        Respond with ONLY the category word lowercase.
-        """
+    def retrieve(self, state: RepoState):
+        notices = list(state.get("notices", []))
+        info = self._repo_info(state["repository_id"])
+        out = {"repo_url": info["url"], "overview": info["overview"], "indexed_at": info["indexed_at"], "repository_name": info["name"]}
+        limit = config.RETRIEVE_TOP_K if state["query_type"] != "bug_hunt" else config.RETRIEVE_TOP_K + 2
         try:
-            response = self._call_llm_with_retry(contents=prompt, temperature=0.0)
-            q_type = response.text.strip().lower()
-        except Exception as exc:
-            if not self._is_rate_limit_error(exc):
-                raise
-            q_type = self._local_query_classifier(state["user_query"])
-            print("Gemini quota exhausted during classification; using local classifier.")
+            chunks = search_engine.query_codebase(state["user_query"], state["repository_id"], limit=limit)
+        except (QuotaExhausted, LLMUnavailable) as exc:
+            print(f"Vector retrieval unavailable: {exc}")
+            chunks = []
+            notices.append("Semantic search is rate-limited, so I matched files by name instead.")
+            out["fallback_files"] = self._keyword_files(state["repository_id"], state["user_query"])
+        out["chunks"] = chunks
+        out["notices"] = notices
+        out["sources"] = [
+            {"file_path": c["file_path"], "start_line": c["start_line"], "end_line": c["end_line"], "score": c.get("rank_score")}
+            for c in chunks
+        ]
+        return out
 
-        if q_type not in ["code", "architecture", "documentation", "bug_hunt"]:
-            q_type = "code" # Safe default fallback
-            
-        print(f"↳ Identified Intent: Layer '{q_type.upper()}' Routing Activated.")
-        return {"query_type": q_type}
+    def expand(self, state: RepoState):
+        """One hop over the import graph from the best files: what they use and what uses them."""
+        paths = list(dict.fromkeys(c["file_path"] for c in state.get("chunks", [])))[:4]
+        try:
+            return {"neighbors": services.get("graph").neighbors(state["repository_id"], paths)}
+        except Exception as exc:  # noqa: BLE001 - the graph is an enhancement, never a requirement
+            print(f"Graph expansion skipped: {exc}")
+            return {"neighbors": {}}
 
-    def retrieval_planner(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 2: Maps optimal retrieval strategy and pulls root vectors scoped by repo ID."""
-        print(f"🗺️ [Agent 2: Retrieval Planner] Injecting assets for workspace: {state['repository_id']}...")
-        
-        # Safeguard parameters to match your lower layer architecture signatures cleanly
-        matches = self.context_engine.semantic_code_search(
-            query=state['user_query'], 
-            repository_id=state['repository_id'] if state['repository_id'] else None, 
-            limit=2
+    def ctx_code(self, state):
+        return self._context(state, n_chunks=config.RETRIEVE_TOP_K, overview=False, neighbors=True,
+                             focus="Explain how the relevant code works. Walk through the key functions and how they connect.")
+
+    def ctx_architecture(self, state):
+        return self._context(state, n_chunks=4, overview=True, neighbors=True,
+                             focus="Describe the structure: main modules, how they depend on each other, and the data flow. Use the import graph.")
+
+    def ctx_docs(self, state):
+        return self._context(state, n_chunks=4, overview=True, neighbors=False,
+                             focus="Give a clear overview a new contributor could use: purpose, main pieces, and how to run it.")
+
+    def ctx_bugs(self, state):
+        return self._context(state, n_chunks=config.RETRIEVE_TOP_K + 2, overview=False, neighbors=True,
+                             focus="Review the code for concrete defects: logic errors, unsafe input handling, missing error handling, "
+                                   "resource leaks, race conditions. Quote the line range for each finding and say how severe it is. "
+                                   "If you find nothing definite, say so instead of speculating.")
+
+    def _context(self, state, *, n_chunks, overview, neighbors, focus):
+        parts = []
+        if overview or not state.get("chunks"):
+            parts.append(f"<overview>\n{_fence(state.get('overview') or 'No overview is available.')}\n</overview>")
+        if state.get("chunks"):
+            parts.append(f"<files>\n{_format_chunks(state['chunks'], n_chunks)}\n</files>")
+        elif state.get("fallback_files"):
+            parts.append("<candidate_files>\n" + "\n".join(state["fallback_files"]) + "\n</candidate_files>")
+        graph_text = _format_neighbors(state.get("neighbors", {})) if neighbors else ""
+        if graph_text:
+            parts.append(f"<import_graph>\n{_fence(graph_text)}\n</import_graph>")
+        return {"context": "\n".join(parts), "focus": focus}
+
+    def assemble(self, state: RepoState):
+        prompt = (
+            f'<repository name="{state.get("repository_name", "")}" url="{state.get("repo_url", "")}">\n'
+            f"{state['context']}\n</repository>\n\n"
+            f"Question: {state['user_query']}\n\nTask: {state['focus']}"
         )
-        
-        if not matches:
-            return {"target_file": "", "code_snippets": [], "repo_url": "Unknown"}
-            
-        best_match = matches[0]
-        meta = self.context_engine.relational_meta_lookup(
-            best_match["file_path"],
-            repository_id=state["repository_id"],
-        )
-        
-        return {
-            "target_file": best_match["file_path"],
-            "code_snippets": matches,
-            "repository_id": state['repository_id'], 
-            "repo_url": meta["repo_url"] if meta else "Unknown"
-        }
+        return {"prompt": prompt}
 
-    def code_agent(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 3: Analyzes local structures, functional lines, and implementation paths."""
-        print("💻 [Agent 3: Code Agent] Analyzing localized scopes & code targets...")
-        snippets_str = "\n".join([f"File: {m['file_path']}\n```{m['snippet']}```" for m in state['code_snippets']])
-        prompt = f"""
-        You are a specialized Code Analysis Agent. Analyze these structural snippets regarding the query: "{state['user_query']}"
-        Context:
-        {snippets_str}
-        Provide localized scoping insights or class interactions relative to the question.
-        """
-        try:
-            res = self._call_llm_with_retry(contents=prompt)
-            finding = f"Code Analysis:\n{res.text}"
-        except Exception as exc:
-            if not self._is_rate_limit_error(exc):
-                raise
-            finding = self._fallback_findings(state, "Code Analysis")
+    def generate(self, state: RepoState):
+        key = _cache_key(state)
+        if key in _ANSWER_CACHE:
+            return {"answer": _ANSWER_CACHE[key], "degraded": False}
+        result = self.llm.generate(SYSTEM_PROMPT, state["prompt"], lambda notice: self.extractive_answer(state, notice))
+        if not result["degraded"]:
+            self._remember(key, result["text"])
+        notices = list(state.get("notices", []))
+        if result["notice"]:
+            notices.append(result["notice"])
+        return {"answer": result["text"], "degraded": result["degraded"], "notices": notices}
 
-        return {"analysis_findings": state.get("analysis_findings", []) + [finding]}
-
-    def graph_agent(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 4: Executes multi-hop relationship extraction out of Neo4j Graph Topology."""
-        print("🕸️ [Agent 4: Graph Agent] Navigating multi-hop topological structures...")
-        if not state["target_file"] or state["repository_id"] == "Unknown":
-            return {"graph_paths": []}
-            
-        siblings = self.context_engine.structural_graph_traverse(state["repository_id"], state["target_file"])
-        findings = f"Graph Topology Mapping: File '{state['target_file']}' is clustered inside the repository with structural sibling components: {', '.join(siblings)}"
-        return {"graph_paths": siblings, "analysis_findings": state.get("analysis_findings", []) + [findings]}
-
-    def documentation_agent(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 5: Generates architectural diagrams references, README details or files layout mappings."""
-        print("📝 [Agent 5: Documentation Agent] Generating structural specs...")
-        prompt = f"""
-        You are an Architectural Documentation Agent. Summarize structural or conceptual onboarding elements for: "{state['user_query']}"
-        Target Core Asset: {state['target_file']}
-        Generate clear specifications mapped to the question intent.
-        """
-        try:
-            res = self._call_llm_with_retry(contents=prompt)
-            finding = f"Doc Specifications:\n{res.text}"
-        except Exception as exc:
-            if not self._is_rate_limit_error(exc):
-                raise
-            finding = self._fallback_findings(state, "Doc Specifications")
-
-        return {"analysis_findings": state.get("analysis_findings", []) + [finding]}
-
-    def bug_hunter_agent(self, state: RepoState) -> Dict[str, Any]:
-        """Agent 6: Targets compilation syntax issues, dead imports, or performance leaks."""
-        print("🪲 [Agent 6: Bug Hunter Agent] Auditing codebase for smells & architectural vulnerabilities...")
-        snippets_str = "\n".join([f"File: {m['file_path']}\n```{m['snippet']}```" for m in state['code_snippets']])
-        prompt = f"""
-        You are an expert Static Analysis Bug Hunter. Inspect the code segments below for anti-patterns, circular dependencies, leaking scopes, or dead elements related to: "{state['user_query']}"
-        
-        {snippets_str}
-        """
-        try:
-            res = self._call_llm_with_retry(contents=prompt)
-            finding = f"Static Audit Report:\n{res.text}"
-        except Exception as exc:
-            if not self._is_rate_limit_error(exc):
-                raise
-            finding = self._fallback_findings(state, "Static Audit Report")
-
-        return {"analysis_findings": state.get("analysis_findings", []) + [finding]}
-
-    def answer_synthesizer(self, state: RepoState) -> Dict[str, Any]:
-        """Node Final: Combines collective multi-agent findings into an engineering response."""
-        print("🚀 [Synthesis Node] Aggregating multi-agent findings into final streaming context...")
-        
-        collected_findings = "\n\n".join(state.get("analysis_findings", []))
-        primary_code = state["code_snippets"][0]["snippet"] if state["code_snippets"] else "No direct context mapped."
-        
-        system_instructions = (
-            "You are CodeIntel Core Agentic, an enterprise-grade multi-agent repository analytics layer.\n"
-            "Synthesize the provided analytical data and code segments into a comprehensive, high-fidelity engineering answer.\n"
-            "Reference exact file entities, cross-cluster graph connections, and maintain absolute technical accuracy."
-        )
-
-        user_prompt = f"""
-        Repository Target Base: {state.get('repo_url', 'Unknown')}
-        Primary Target Component: {state.get('target_file', 'Unknown')}
-        
-        ----------------------------------------------------------------------
-        CRITICAL CODE EXTRACT:
-        {primary_code}
-        ----------------------------------------------------------------------
-        
-        COLLECTED INTELLIGENCE FROM SPECIALIZED SUBSYSTEM AGENTS:
-        {collected_findings}
-        
-        ----------------------------------------------------------------------
-        USER QUESTION: {state['user_query']}
-        
-        Synthesize the final technical engineering response:
-        """
-        
-        try:
-            res = self._call_llm_with_retry(
-                contents=user_prompt,
-                system_instruction=system_instructions, 
-                temperature=0.2
-            )
-            return {"final_answer": res.text}
-        except Exception as e:
-            if self._is_rate_limit_error(e):
-                return {"final_answer": self._quota_fallback_answer(state)}
-
-            print("Primary model issue during synthesis. Attempting fallback model...")
-            try:
-                res = self._call_llm_with_retry(
-                    contents=user_prompt,
-                    system_instruction=system_instructions,
-                    temperature=0.2,
-                    model_override=self.fallback_model
-                )
-                return {"final_answer": f"[Failover Active] {res.text}"}
-            except Exception as fallback_exc:
-                if self._is_rate_limit_error(fallback_exc):
-                    return {"final_answer": self._quota_fallback_answer(state)}
-                raise
-
-    # =====================================================================
-    # 4. CONDITIONAL ROUTING MANAGEMENT (THE GRAPH EDGES)
-    # =====================================================================
-    def _router_edge(self, state: RepoState) -> str:
-        """Determines the specific routing track based on classified intent."""
+    # ------------------------------------------------------------------ routing
+    @staticmethod
+    def _route(state: RepoState) -> str:
         return state["query_type"]
 
-    def _compile_agentic_workflow(self):
-        """Constructs and compiles the asynchronous state processing graph topology."""
-        workflow = StateGraph(RepoState)
+    @staticmethod
+    def _after_assemble(state: RepoState) -> str:
+        return END if state.get("stream") or not (state.get("chunks") or state.get("overview")) else "generate"
 
-        # Register Workflow Nodes
-        workflow.add_node("query_classifier", self.query_classifier)
-        workflow.add_node("retrieval_planner", self.retrieval_planner)
-        workflow.add_node("code_agent", self.code_agent)
-        workflow.add_node("graph_agent", self.graph_agent)
-        workflow.add_node("documentation_agent", self.documentation_agent)
-        workflow.add_node("bug_hunter_agent", self.bug_hunter_agent)
-        workflow.add_node("answer_synthesizer", self.answer_synthesizer)
+    def _compile(self):
+        wf = StateGraph(RepoState)
+        for name, fn in [("classify", self.classify), ("retrieve", self.retrieve), ("expand", self.expand),
+                         ("ctx_code", self.ctx_code), ("ctx_architecture", self.ctx_architecture),
+                         ("ctx_docs", self.ctx_docs), ("ctx_bugs", self.ctx_bugs),
+                         ("assemble", self.assemble), ("generate", self.generate)]:
+            wf.add_node(name, fn)
+        wf.set_entry_point("classify")
+        wf.add_edge("classify", "retrieve")
+        wf.add_edge("retrieve", "expand")
+        wf.add_conditional_edges("expand", self._route, {
+            "code": "ctx_code", "architecture": "ctx_architecture", "documentation": "ctx_docs", "bug_hunt": "ctx_bugs"})
+        for ctx in ("ctx_code", "ctx_architecture", "ctx_docs", "ctx_bugs"):
+            wf.add_edge(ctx, "assemble")
+        wf.add_conditional_edges("assemble", self._after_assemble, {"generate": "generate", END: END})
+        wf.add_edge("generate", END)
+        return wf.compile()
 
-        # Set Workflow Entry Point
-        workflow.set_entry_point("query_classifier")
+    # ------------------------------------------------------------------ helpers
+    def _repo_info(self, repository_id: str) -> dict:
+        with session_scope() as session:
+            repo = session.get(Repository, repository_id)
+            if not repo:
+                return {"url": "", "overview": "", "indexed_at": "", "name": ""}
+            return {"url": repo.clone_url, "overview": repo.overview or "", "indexed_at": str(repo.indexed_at), "name": repo.name}
 
-        # Intent Vector Ingestion Transition
-        workflow.add_edge("query_classifier", "retrieval_planner")
+    def _keyword_files(self, repository_id: str, query: str) -> list:
+        wanted = set(tokenize(query))
+        with session_scope() as session:
+            paths = [p for (p,) in session.query(FileMetadata.relative_path).filter_by(repository_id=repository_id)]
+        scored = sorted(((len(wanted & set(tokenize(p))), p) for p in paths), reverse=True)
+        return [p for score, p in scored[:8] if score] or paths[:8]
 
-        # Set Conditional Branch Routes
-        workflow.add_conditional_edges(
-            "retrieval_planner",
-            self._router_edge,
-            {
-                "code": "code_agent",
-                "architecture": "graph_agent",
-                "documentation": "documentation_agent",
-                "bug_hunt": "bug_hunter_agent"
-            }
-        )
+    @staticmethod
+    def _remember(key, text):
+        _ANSWER_CACHE[key] = text
+        while len(_ANSWER_CACHE) > 128:
+            _ANSWER_CACHE.popitem(last=False)
 
-        # Map all analytical engines back to convergence synthesis step
-        workflow.add_edge("code_agent", "answer_synthesizer")
-        workflow.add_edge("graph_agent", "answer_synthesizer")
-        workflow.add_edge("documentation_agent", "answer_synthesizer")
-        workflow.add_edge("bug_hunter_agent", "answer_synthesizer")
+    def extractive_answer(self, state: RepoState, notice: str = None) -> str:
+        """No-LLM answer assembled from retrieved code and the stored overview."""
+        lines = [f"> {notice}", ""] if notice else []
+        if state.get("chunks"):
+            lines.append("**Most relevant code I found:**")
+            for c in state["chunks"][:4]:
+                snippet = c["snippet"].strip().splitlines()
+                preview = "\n".join(snippet[:10])
+                lines += [f"\n`{c['file_path']}:{c['start_line']}-{c['end_line']}`", f"```\n{preview}\n```"]
+        elif state.get("fallback_files"):
+            lines.append("**Files that look related:**\n" + "\n".join(f"- `{p}`" for p in state["fallback_files"]))
+        if state.get("overview"):
+            lines += ["", "**Repository overview:**", state["overview"][:1800]]
+        if not state.get("chunks") and not state.get("overview"):
+            lines.append("I couldn't find anything relevant to that question in this repository.")
+        return "\n".join(lines)
 
-        # Terminate pipeline
-        workflow.add_edge("answer_synthesizer", END)
+    def _initial(self, query, repository_id, stream):
+        return {"user_query": query, "repository_id": repository_id, "stream": stream, "notices": [], "chunks": [], "neighbors": {}}
 
-        return workflow.compile()
+    # ------------------------------------------------------------------ public API
+    def answer(self, query: str, repository_id: str) -> dict:
+        state = self.graph.invoke(self._initial(query, repository_id, stream=False))
+        if not state.get("answer"):
+            state["answer"] = self.extractive_answer(state)
+        return {"answer": state["answer"], "sources": state.get("sources", []), "notices": state.get("notices", []), "query_type": state.get("query_type")}
 
-    def execute_query(self, user_question: str, repository_id: str = None) -> str:
-        """Synchronous runner interface using compiled LangGraph workflow."""
-        initial_state: RepoState = {
-            "user_query": user_question,
-            "query_type": "code",
-            "target_file": "",
-            "repository_id": repository_id or "",
-            "repo_url": "",
-            "code_snippets": [],
-            "graph_paths": [],
-            "analysis_findings": [],
-            "final_answer": ""
+    async def astream(self, query: str, repository_id: str):
+        """Yields NDJSON-ready events: status, sources, notice, token, done."""
+        status = {
+            "classify": "Reading your question",
+            "retrieve": "Searching the repository",
+            "expand": "Following imports between files",
+            "assemble": "Preparing context",
         }
-        
-        final_output = self.graph.invoke(initial_state)
-        return final_output.get("final_answer", "❌ Execution failed to synthesize final answer.")
+        state = self._initial(query, repository_id, stream=True)
+        yield {"type": "status", "text": status["classify"]}
+        async for update in self.graph.astream(state, stream_mode="updates"):
+            for node, delta in update.items():
+                state.update(delta)
+                if node in status and node != "classify":
+                    yield {"type": "status", "text": status[node]}
+        for notice in state.get("notices", []):
+            yield {"type": "notice", "text": notice}
+        yield {"type": "sources", "files": state.get("sources", []), "query_type": state.get("query_type")}
 
-    async def stream_agentic_tokens(self, user_query: str, repository_id: str = None):
-        """
-        Async generator to stream the multi-agent reasoning process 
-        and the final LLM token output directly to the frontend.
-        """
-        yield "🧠 Initiating CodeIntel Agentic Matrix...\n\n"
-        await asyncio.sleep(0.1)
-
-        initial_state: RepoState = {
-            "user_query": user_query,
-            "query_type": "code",
-            "target_file": "",
-            "repository_id": repository_id or "",
-            "repo_url": "",
-            "code_snippets": [],
-            "graph_paths": [],
-            "analysis_findings": [],
-            "final_answer": ""
-        }
-
-        # 1. Phase 1: Classification
-        yield "🔍 Classifying intent and structural routes...\n"
-        try:
-            q_type_res = await asyncio.to_thread(self.query_classifier, initial_state)
-            initial_state.update(q_type_res)
-            yield f"↳ Route established: Layer '{initial_state['query_type'].upper()}' activated.\n\n"
-        except Exception as e:
-            yield f"❌ Classification Layer Error: {str(e)}\n"
+        key = _cache_key(state)
+        if key in _ANSWER_CACHE:
+            yield {"type": "notice", "text": "Answered from cache, no model call needed."}
+            text = _ANSWER_CACHE[key]
+            for i in range(0, len(text), 160):
+                yield {"type": "token", "text": text[i : i + 160]}
+            yield {"type": "done"}
             return
-        await asyncio.sleep(0.1)
-
-        # 2. Phase 2: Retrieval
-        yield "🗺️ Querying Vector & Graph databases for context...\n"
-        try:
-            retrieval_res = await asyncio.to_thread(self.retrieval_planner, initial_state)
-            initial_state.update(retrieval_res)
-        except Exception as e:
-            yield f"❌ Backend Agent Engine Exception: {str(e)}\n"
+        if not (state.get("chunks") or state.get("overview")):
+            yield {"type": "token", "text": self.extractive_answer(state)}
+            yield {"type": "done"}
             return
-        await asyncio.sleep(0.1)
 
-        # 3. Phase 3: Specialized Agent Analysis
-        q_type = initial_state["query_type"]
-        yield f"⚙️ Engaging localized '{q_type}' expert agent...\n"
-        
-        try:
-            if q_type == "code":
-                agent_res = await asyncio.to_thread(self.code_agent, initial_state)
-            elif q_type == "architecture":
-                agent_res = await asyncio.to_thread(self.graph_agent, initial_state)
-            elif q_type == "documentation":
-                agent_res = await asyncio.to_thread(self.documentation_agent, initial_state)
-            else:
-                agent_res = await asyncio.to_thread(self.bug_hunter_agent, initial_state)
-            
-            initial_state.update(agent_res)
-        except Exception as e:
-            yield f"❌ Expert Node Execution Failure: {str(e)}\n"
-            return
-        await asyncio.sleep(0.1)
-
-        yield "\n🚀 Multi-agent synthesis complete. Generating response:\n---\n\n"
-        await asyncio.sleep(0.2)
-
-        # 4. Phase 4: Final Streaming Synthesis
-        collected_findings = "\n\n".join(initial_state.get("analysis_findings", []))
-        primary_code = initial_state["code_snippets"][0]["snippet"] if initial_state.get("code_snippets") else "No direct context mapped."
-        
-        system_instructions = (
-            "You are CodeIntel Core Agentic, an enterprise-grade multi-agent repository analytics layer.\n"
-            "Synthesize the provided analytical data and code segments into a comprehensive, high-fidelity engineering answer.\n"
-            "Reference exact file entities, cross-cluster graph connections, and maintain absolute technical accuracy."
-        )
-
-        user_prompt = f"""
-        Repository Target Base: {initial_state.get('repo_url', 'Unknown')}
-        Primary Target Component: {initial_state.get('target_file', 'Unknown')}
-        
-        ----------------------------------------------------------------------
-        CRITICAL CODE EXTRACT:
-        {primary_code}
-        ----------------------------------------------------------------------
-        
-        COLLECTED INTELLIGENCE FROM SPECIALIZED SUBSYSTEM AGENTS:
-        {collected_findings}
-        
-        ----------------------------------------------------------------------
-        USER QUESTION: {initial_state['user_query']}
-        
-        Synthesize the final technical engineering response:
-        """
-        
-        try:
-            response_stream = await asyncio.to_thread(
-                self._call_llm_with_retry,
-                contents=user_prompt,
-                system_instruction=system_instructions,
-                temperature=0.2,
-                is_stream=True,
-            )
-
-            # Pull each chunk in a worker thread so the event loop stays responsive.
-            stream_iter = iter(response_stream)
-            sentinel = object()
-            while True:
-                chunk = await asyncio.to_thread(next, stream_iter, sentinel)
-                if chunk is sentinel:
-                    break
-                if chunk.text:
-                    yield chunk.text
-                    
-        except Exception as e:
-            if self._is_rate_limit_error(e):
-                yield "\n\n" + self._quota_fallback_answer(initial_state)
-            else:
-                yield f"\n\nSynthesis Error: {str(e)}"
-
-
-# =====================================================================
-# 5. BACKWARD COMPATIBILITY LAYERS
-# =====================================================================
-class CodeIntelAgent:
-    def __init__(self, model_name="gemini-2.5-flash"):
-        self.orchestrator = CodeIntelAgenticPlatform(model_name=model_name)
-        
-    def answer_with_context(self, user_query: str, repository_id: str = None) -> str:
-        """Forward tracking properties directly into execution engines safely."""
-        return self.orchestrator.execute_query(user_query, repository_id=repository_id)
-
-if __name__ == "__main__":
-    platform = CodeIntelAgenticPlatform()
-    test_question = "Find dead code or circular paths in our tracking layer components."
-    print("🤖 Running CodeIntel Agentic Simulation Task...")
-    result = platform.execute_query(test_question)
-    print("\n💡 === FINAL AGENTIC LAYER RESPONSE ===")
-    print(result)
+        yield {"type": "status", "text": "Writing the answer"}
+        collected, degraded = [], False
+        events = self.llm.stream(SYSTEM_PROMPT, state["prompt"], lambda notice: self.extractive_answer(state, notice))
+        sentinel = object()
+        while True:
+            event = await asyncio.to_thread(next, events, sentinel)
+            if event is sentinel:
+                break
+            kind, value = event
+            if kind == "token":
+                collected.append(value)
+                yield {"type": "token", "text": value}
+            elif kind == "notice":
+                degraded = True
+                yield {"type": "notice", "text": value}
+        if collected and not degraded:
+            self._remember(key, "".join(collected))
+        yield {"type": "done"}
